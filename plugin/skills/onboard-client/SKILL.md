@@ -7,7 +7,7 @@ Ledgerly will not let anyone create an order or invoice for a client until every
 
 ## Adding a client
 
-1. Call `list_clients` first so you do not create a duplicate. Names are matched ignoring case.
+1. Call `list_clients` first so you do not create a duplicate. Names are matched ignoring case. The list comes in pages (default 50): if `has_more` is true, fetch the next page with `offset` before deciding the client does not exist.
 2. Call `create_client` with the business name and, if the user has it, the contact email. The client starts with three required documents: `business_registration`, `tax_id` and `authorized_signatory`.
 3. Tell the user which documents are outstanding.
 

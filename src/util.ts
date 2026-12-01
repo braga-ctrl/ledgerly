@@ -5,10 +5,18 @@ export interface Env {
   REQUIRED_CLIENT_DOCS: string;
 }
 
+/** The named person behind a request. null means the shared workspace key. */
+export interface CtxUser {
+  id: string;
+  name: string;
+  role: "admin" | "member";
+}
+
 export interface Ctx {
   db: D1Database;
   orgId: string;
   env: Env;
+  user: CtxUser | null;
 }
 
 export class HttpError extends Error {
@@ -101,4 +109,25 @@ export function reqArray(a: Args, k: string): Record<string, unknown>[] {
   if (!Array.isArray(v) || v.length === 0) throw bad(`"${k}" must be a non-empty array`);
   for (const item of v) if (typeof item !== "object" || item === null) throw bad(`"${k}" items must be objects`);
   return v as Record<string, unknown>[];
+}
+
+/** Paging for list tools: a bounded page size (default 50, at most 200) and an offset. */
+export function pageArgs(a: Args, defaultLimit = 50, maxLimit = 200): { limit: number; offset: number } {
+  return { limit: Math.min(optInt(a, "limit", 1, defaultLimit), maxLimit), offset: optInt(a, "offset", 0, 0) };
+}
+
+/** The paging block every list result carries, so callers know whether there is more. */
+export const pageInfo = (total: number, page: { limit: number; offset: number }, returned: number) => ({
+  total,
+  limit: page.limit,
+  offset: page.offset,
+  has_more: page.offset + returned < total,
+});
+
+/** Optional "from" / "to" dates (inclusive, YYYY-MM-DD) for list tools. */
+export function dateRange(a: Args): { from: string; to: string } {
+  const from = optDate(a, "from") ?? "0000-01-01";
+  const to = optDate(a, "to") ?? "9999-12-31";
+  if (from > to) throw new HttpError(400, `"from" (${from}) is after "to" (${to})`);
+  return { from, to };
 }

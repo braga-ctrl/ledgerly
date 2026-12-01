@@ -37,6 +37,14 @@ An invoice from a fulfilled order, or one that has been paid, cannot be voided o
 
 If Ledgerly says the original cost of an older invoice was not recorded, offer `return_stock: false` and explain the stock will not be put back automatically.
 
+## Counting stock: damage, loss and found stock
+
+When the shelf count and Ledgerly disagree, use `adjust_stock` with the `sku`, a `qty_change` (negative removes stock for damage or loss, positive adds stock that was found) and a real `reason` such as "water damage" or "stock count". It is valued at the product's current average cost and posted to Inventory Adjustments, so it shows up as a loss or gain on the profit and loss. Ask for the reason; never make one up. Say what it will cost before you do it, and report any `warnings` (stock now below what open orders reserved). It cannot be undone, only corrected by another adjustment. Do not use `receive_stock` for found stock: that is for purchases and needs a supplier cost.
+
+## Dates in closed months
+
+Postings dated in a month that has been closed are refused with a message naming the month. Do not change the date to get around it. Tell the user the month is closed; only an admin can reopen it (see the `month-end-review` skill), and that needs a reason.
+
 ## Changing a product
 
 Use `update_product` for a name, price or reorder level. A new price applies to new orders only; existing orders and invoices keep the price they were made at, so say so. Cost cannot be edited: it changes only when stock is received.
@@ -50,6 +58,10 @@ When adding a product with `add_product`, ask the user for its reorder level (th
 ## When cash would go negative
 
 Cash payments (stock bought for cash, cash expenses, supplier payments) follow the workspace cash policy. If the result carries `warnings`, tell the user in plain words and offer the fixes it names: record owner funding with `record_owner_investment`, or receive on credit / record the expense as payable. If the call is refused because of the cash policy, do not retry with changed numbers or change the policy yourself: explain the options. `get_settings` shows the policy and `update_settings` changes it, but only when the user asks.
+
+## Long lists
+
+`list_invoices`, `list_orders`, `list_clients` and `get_journal` return pages (default 50, at most 200). The result says `total` and `has_more`; ask for the next page with `offset`. Narrow with `from` and `to` (invoices by issue date, orders by the day placed, journal by entry date) instead of paging through everything. Say how many you looked at when a list is longer than one page.
 
 ## Always finish with
 

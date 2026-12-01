@@ -33,6 +33,7 @@
   .btn:hover { border-color: var(--muted); }
   .btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
   .btn.small { padding: 3px 9px; font-size: 13px; }
+  .btn:disabled { opacity: .45; cursor: default; }
   .btn.danger { color: var(--bad); }
   .kpis { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; }
   .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; box-shadow: var(--shadow); }
@@ -100,6 +101,7 @@ try { apiKey = localStorage.getItem(KEY_NAME) || ""; } catch (e) {}
 let schemas = {};
 let currency = "USD";
 let view = "dashboard";
+const auditFilter = {};
 
 // ---------- helpers ----------
 function h(tag, props, ...kids) {
@@ -148,6 +150,19 @@ function table(cols, rows, onClick) {
         cols.map((c) => h("td", { class: c.num ? "num" : "" }, c.f(r))))))));
 }
 
+// Long lists come in pages (the server caps the page size). offsets[view] is where the current page starts.
+const PAGE = 25;
+const offsets = {};
+function pager(name, res) {
+  const from = res.total === 0 ? 0 : res.offset + 1, to = res.offset + (res.limit < res.total - res.offset ? res.limit : res.total - res.offset);
+  const go = (o) => { offsets[name] = Math.max(0, o); render(); };
+  return h("div", { class: "row", style: "justify-content:space-between;margin:10px 2px" },
+    h("span", { class: "muted" }, res.total === 0 ? "" : "Showing " + from + "–" + to + " of " + res.total),
+    res.total > res.limit ? h("span", { class: "row" },
+      h("button", { class: "btn small", disabled: res.offset === 0, onclick: () => go(res.offset - res.limit) }, "Previous"),
+      h("button", { class: "btn small", disabled: !res.has_more, onclick: () => go(res.offset + res.limit) }, "Next")) : null);
+}
+
 function openDialog(...content) {
   const b = $("#dlgBody");
   b.replaceChildren(...content.flat(Infinity).filter((x) => x != null && x !== false));
@@ -161,7 +176,7 @@ function example(s) {
   if (s.type === "object") { const o = {}; for (const [k, v] of Object.entries(s.properties || {})) o[k] = v.type === "integer" ? 1 : v.type === "number" ? 0 : ""; return o; }
   return "";
 }
-function openForm(toolName, title, hint) {
+function openForm(toolName, title, hint, prefill) {
   const t = schemas[toolName]; if (!t) return;
   const props = t.inputSchema.properties || {}, req = t.inputSchema.required || [];
   const err = h("p", { class: "err" });
@@ -169,12 +184,13 @@ function openForm(toolName, title, hint) {
     let input;
     if (sch.enum) input = h("select", { name }, req.includes(name) ? null : h("option", { value: "" }, "(not set)"), sch.enum.map((v) => h("option", { value: v }, v)));
     else if (sch.type === "boolean") input = h("input", { type: "checkbox", name });
-    else if (sch.type === "number" || sch.type === "integer") input = h("input", { type: "number", name, step: sch.type === "integer" ? "1" : "0.01", min: "0" });
+    else if (sch.type === "number" || sch.type === "integer") input = h("input", { type: "number", name, step: sch.type === "integer" ? "1" : "0.01", min: name === "qty_change" ? null : "0" });
     else if (sch.type === "array") input = h("textarea", { name, rows: 4, "data-json": "1" }), input.value = JSON.stringify([example(sch.items)], null, 1);
     else input = h("input", { type: sch.format === "date" ? "date" : "text", name });
     const note = sch.type === "array" ? h("span", { class: "muted", style: "font-size:12.5px" }, " JSON list: edit the example") : null;
     return h("label", {}, h("span", { class: "lbl" }, name.replace(/_/g, " ") + (req.includes(name) ? " *" : ""), note), input);
   });
+  for (const f of fields) { const el = f.querySelector("[name]"); if (prefill && prefill[el.name] !== undefined) el.value = prefill[el.name]; }
   const form = h("form", {}, fields, err,
     h("div", { class: "actions" },
       h("button", { type: "button", class: "btn", onclick: closeDialog }, "Cancel"),
@@ -239,7 +255,8 @@ const views = {
   },
 
   async clients(root) {
-    const { clients } = await call("list_clients");
+    const res = await call("list_clients", { limit: PAGE, offset: offsets.clients || 0 });
+    const { clients } = res;
     root.append(
       h("div", { class: "spread" }, h("h2", { style: "margin:0" }, "Clients"), h("button", { class: "btn primary", onclick: () => openForm("create_client") }, "New client")),
       table([
@@ -249,7 +266,8 @@ const views = {
         { h: "Days pending", num: 1, f: (r) => (r.days_pending === null ? "" : r.days_pending) },
         { h: "Blocking approval", f: (r) => r.blocking_documents.map((b) => b.doc_type.replace(/_/g, " ") + (b.waiting_on === "reviewer" ? " (to review)" : "")).join(", ") },
         { h: "Credit held", num: 1, f: (r) => (r.credit_balance ? fmt(r.credit_balance) : "") },
-      ], clients, (r) => clientDetail(r.id)));
+      ], clients, (r) => clientDetail(r.id)),
+      pager("clients", res));
   },
 
   async inventory(root) {
@@ -268,11 +286,13 @@ const views = {
         { h: "Avg cost", num: 1, f: (r) => fmt(r.unit_cost) },
         { h: "Stock value", num: 1, f: (r) => fmt(r.stock_value) },
         { h: "", f: (r) => (r.low_stock ? h("span", { class: "tag overdue" }, "low stock") : "") },
+        { h: "", f: (r) => h("button", { class: "btn small", title: "Correct the count: damage, loss or found stock", onclick: () => openForm("adjust_stock", "Adjust stock: " + r.sku, "Use a negative number to write stock off (damage, loss) and a positive number for stock you found. A reason is required and it goes in the audit log.", { sku: r.sku }) }, "Adjust") },
       ], products));
   },
 
   async orders(root) {
-    const { orders } = await call("list_orders");
+    const res = await call("list_orders", { limit: PAGE, offset: offsets.orders || 0 });
+    const { orders } = res;
     root.append(
       h("div", { class: "spread" }, h("h2", { style: "margin:0" }, "Orders"), h("button", { class: "btn primary", onclick: () => openForm("create_order") }, "New order")),
       table([
@@ -283,11 +303,13 @@ const views = {
         { h: "", f: (r) => r.status === "confirmed" ? h("span", { class: "row" },
             h("button", { class: "btn small primary", onclick: () => act("fulfill_order", { order_id: r.order_id }, "Order fulfilled and invoiced") }, "Fulfil"),
             h("button", { class: "btn small danger", onclick: () => act("cancel_order", { order_id: r.order_id }, "Order cancelled") }, "Cancel")) : "" },
-      ], orders));
+      ], orders),
+      pager("orders", res));
   },
 
   async invoices(root) {
-    const { invoices } = await call("list_invoices");
+    const res = await call("list_invoices", { limit: PAGE, offset: offsets.invoices || 0 });
+    const { invoices } = res;
     root.append(
       h("div", { class: "spread" }, h("h2", { style: "margin:0" }, "Invoices"), h("button", { class: "btn primary", onclick: () => openForm("create_invoice") }, "New invoice")),
       table([
@@ -297,11 +319,12 @@ const views = {
         { h: "Total", num: 1, f: (r) => fmt(r.total) },
         { h: "Balance", num: 1, f: (r) => fmt(r.balance) },
         { h: "Status", f: (r) => r.overdue ? h("span", { class: "tag overdue" }, r.days_overdue + "d overdue") : tag(r.status) },
-      ], invoices, (r) => invoiceDetail(r.number)));
+      ], invoices, (r) => invoiceDetail(r.number)),
+      pager("invoices", res));
   },
 
   async reports(root) {
-    const [tb, pl, j] = await Promise.all([call("get_trial_balance"), call("get_profit_and_loss"), call("get_journal", { limit: 15 })]);
+    const [tb, pl, j, bs] = await Promise.all([call("get_trial_balance"), call("get_profit_and_loss"), call("get_journal", { limit: 15 }), call("get_balance_sheet")]);
     root.append(
       h("h2", {}, "Reports"),
       h("div", { class: "grid2" },
@@ -314,15 +337,104 @@ const views = {
         h("div", {}, h("h3", { style: "margin-top:0" }, "Trial balance, " + tb.as_of),
           table([{ h: "Account", f: (r) => r.account }, { h: "Debit", num: 1, f: (r) => (r.debit ? fmt(r.debit) : "") }, { h: "Credit", num: 1, f: (r) => (r.credit ? fmt(r.credit) : "") }],
             [...tb.lines, { account: tb.balanced ? "Total (balanced)" : "Total (OUT OF BALANCE)", debit: tb.total_debit, credit: tb.total_credit }]))),
+      h("h3", {}, "Balance sheet, " + bs.as_of + " ", h("span", { class: "tag " + (bs.balanced && bs.ties_to_trial_balance ? "paid" : "overdue") }, bs.balanced && bs.ties_to_trial_balance ? "balanced, ties to trial balance" : "OUT OF BALANCE")),
+      h("div", { class: "grid2" },
+        table([{ h: "Assets", f: (r) => r[0] }, { h: "", num: 1, f: (r) => fmt(r[1]) }], [...bs.assets.map((r) => [r.account, r.amount]), ["Total assets", bs.total_assets]]),
+        table([{ h: "Liabilities and equity", f: (r) => r[0] }, { h: "", num: 1, f: (r) => fmt(r[1]) }], [
+          ...bs.liabilities.map((r) => [r.account, r.amount]), ["Total liabilities", bs.total_liabilities],
+          ...bs.equity.map((r) => [r.account, r.amount]), ["Total equity", bs.total_equity],
+          ["Liabilities + equity", bs.total_liabilities_and_equity]])),
       h("h3", {}, "Latest journal entries"),
       table([
-        { h: "Date", f: (e) => e.date }, { h: "Memo", f: (e) => e.memo },
+        { h: "Date", f: (e) => e.date }, { h: "Memo", f: (e) => e.memo }, { h: "By", f: (e) => e.created_by },
         { h: "Lines", f: (e) => e.lines.map((l) => (l.debit ? "Dr " : "Cr ") + l.account + " " + fmt(l.debit || l.credit)).join("  ·  ") },
       ], j.entries),
       h("div", { class: "row", style: "margin-top:14px" },
         h("button", { class: "btn", onclick: () => openForm("record_expense") }, "Record expense"),
         h("button", { class: "btn", onclick: () => openForm("pay_supplier") }, "Pay supplier"),
         h("button", { class: "btn", onclick: () => openForm("record_owner_investment") }, "Owner investment")));
+  },
+
+  // Who did what, when. Filters stay in auditFilter while paging.
+  async audit(root) {
+    const f = auditFilter;
+    const args = { limit: PAGE, offset: offsets.audit || 0 };
+    for (const k of ["user", "document", "from", "to"]) if (f[k]) args[k] = f[k];
+    const inputs = {
+      user: h("input", { type: "text", placeholder: "person, or workspace", value: f.user || "" }),
+      document: h("input", { type: "text", placeholder: "INV-00001 or an id", value: f.document || "" }),
+      from: h("input", { type: "date", value: f.from || "" }),
+      to: h("input", { type: "date", value: f.to || "" }),
+    };
+    const apply = () => { for (const k in inputs) auditFilter[k] = inputs[k].value.trim(); offsets.audit = 0; render(); };
+    const res = await call("get_audit_log", args);
+    root.append(
+      h("h2", {}, "Audit log"),
+      h("p", { class: "hint" }, "Every order, invoice, payment, stock movement and journal entry with who made it, plus edits and corrections. Nothing in this log can be edited or deleted."),
+      h("div", { class: "card", style: "padding:12px" }, h("div", { class: "grid2" },
+        h("label", {}, h("span", { class: "lbl" }, "person"), inputs.user), h("label", {}, h("span", { class: "lbl" }, "document"), inputs.document),
+        h("label", {}, h("span", { class: "lbl" }, "from"), inputs.from), h("label", {}, h("span", { class: "lbl" }, "to"), inputs.to)),
+        h("div", { class: "actions" }, h("button", { class: "btn", onclick: () => { for (const k in inputs) auditFilter[k] = ""; offsets.audit = 0; render(); } }, "Clear"), h("button", { class: "btn primary", onclick: apply }, "Filter"))),
+      table([
+        { h: "When (UTC)", f: (e) => e.at },
+        { h: "Who", f: (e) => e.user },
+        { h: "What", f: (e) => e.action + " " + e.entity_type.replace(/_/g, " ") },
+        { h: "Details", f: (e) => Object.entries(e.detail || {}).filter(([, v]) => v !== null && v !== "").map(([k, v]) => k.replace(/_/g, " ") + ": " + (typeof v === "object" ? JSON.stringify(v) : v)).join(" · ") },
+      ], res.entries),
+      pager("audit", res));
+  },
+
+  // Users, closed months and the named-users switch. Admin only: a member sees a note instead.
+  async admin(root) {
+    const me = await call("whoami");
+    root.append(h("h2", {}, "People and periods"), h("p", { class: "hint" }, "You are signed in as " + me.signed_in_as + " (" + me.role + ")."));
+    if (me.role !== "admin") { root.append(h("div", { class: "card" }, h("div", { class: "empty" }, "Only workspace admins can manage users and close periods."))); return; }
+    const [u, p] = await Promise.all([call("list_users"), call("list_periods")]);
+    const keyDialog = (res) => openDialog(
+      h("h2", {}, res.name + "'s key"),
+      h("p", { class: "hint" }, "Copy it now: it is shown once. " + res.name + " signs in with it, and everything they do is recorded under their name."),
+      h("div", { class: "card", style: "padding:12px;word-break:break-all;font-family:ui-monospace,monospace" }, res.api_key),
+      h("div", { class: "actions" }, h("button", { class: "btn primary", onclick: () => { closeDialog(); render(); } }, "Done")));
+    const newUser = () => {
+      const name = h("input", { type: "text" }), email = h("input", { type: "text" });
+      const role = h("select", {}, h("option", { value: "member" }, "member (everyday work)"), h("option", { value: "admin" }, "admin (also manages users and periods)"));
+      const err = h("p", { class: "err" });
+      openDialog(h("h2", {}, "New user"), h("label", {}, h("span", { class: "lbl" }, "name *"), name), h("label", {}, h("span", { class: "lbl" }, "email"), email), h("label", {}, h("span", { class: "lbl" }, "role"), role), err,
+        h("div", { class: "actions" }, h("button", { class: "btn", onclick: closeDialog }, "Cancel"),
+          h("button", { class: "btn primary", onclick: async () => { err.textContent = ""; try { keyDialog(await call("create_user", { name: name.value, email: email.value || undefined, role: role.value })); } catch (e) { if (e.message !== "auth") err.textContent = e.message; } } }, "Create")));
+    };
+    const reopen = (period) => {
+      const reason = h("input", { type: "text", placeholder: "why is it being reopened?" }); const err = h("p", { class: "err" });
+      openDialog(h("h2", {}, "Reopen " + period), h("p", { class: "hint" }, "Entries can be posted into the month again. The reason is recorded."), h("label", {}, h("span", { class: "lbl" }, "reason *"), reason), err,
+        h("div", { class: "actions" }, h("button", { class: "btn", onclick: closeDialog }, "Cancel"),
+          h("button", { class: "btn primary", onclick: async () => { try { await call("reopen_period", { period, reason: reason.value }); closeDialog(); toast("Reopened " + period); render(); } catch (e) { if (e.message !== "auth") err.textContent = e.message; } } }, "Reopen")));
+    };
+    const close = () => {
+      const month = h("input", { type: "month" }); const err = h("p", { class: "err" });
+      openDialog(h("h2", {}, "Close a month"), h("p", { class: "hint" }, "Nothing dated inside a closed month can be posted. Only finished months can be closed. You can reopen it later with a reason."), h("label", {}, h("span", { class: "lbl" }, "month *"), month), err,
+        h("div", { class: "actions" }, h("button", { class: "btn", onclick: closeDialog }, "Cancel"),
+          h("button", { class: "btn primary", onclick: async () => { try { await call("close_period", { period: month.value }); closeDialog(); toast("Closed " + month.value); render(); } catch (e) { if (e.message !== "auth") err.textContent = e.message; } } }, "Close month")));
+    };
+    root.append(
+      h("div", { class: "spread" }, h("h3", { style: "margin:0" }, "Users"), h("button", { class: "btn primary", onclick: newUser }, "New user")),
+      table([
+        { h: "Name", f: (r) => r.name }, { h: "Email", f: (r) => r.email || "" }, { h: "Role", f: (r) => r.role },
+        { h: "Status", f: (r) => tag(r.active ? "active" : "deactivated") },
+        { h: "", f: (r) => r.active ? h("span", { class: "row" },
+            h("button", { class: "btn small", onclick: async () => { if (confirm("Issue a new key for " + r.name + "? The old key and their connected apps stop working.")) { try { keyDialog(await call("reset_user_key", { user: r.user_id })); } catch (e) { if (e.message !== "auth") toast(e.message, 6000); } } } }, "Reset key"),
+            h("button", { class: "btn small danger", onclick: () => { if (confirm("Deactivate " + r.name + "? Their name stays on everything they did.")) act("deactivate_user", { user: r.user_id }, r.name + " deactivated"); } }, "Deactivate")) : "" },
+      ], u.users),
+      h("div", { class: "card", style: "padding:12px;margin-top:10px" }, h("div", { class: "spread" },
+        h("span", {}, u.require_named_users ? "Named users are required: the shared workspace key can only read and manage users." : "The shared workspace key can still post. Require named users once everyone has their own key."),
+        h("button", { class: "btn", onclick: () => act("update_settings", { require_named_users: !u.require_named_users }, u.require_named_users ? "Shared key allowed again" : "Named users are now required") }, u.require_named_users ? "Allow the shared key" : "Require named users"))),
+      h("div", { class: "spread", style: "margin-top:22px" }, h("h3", { style: "margin:0" }, "Closed months"), h("button", { class: "btn primary", onclick: close }, "Close a month")),
+      table([
+        { h: "Month", f: (r) => r.period }, { h: "Status", f: (r) => tag(r.status) },
+        { h: "Closed by", f: (r) => (r.closed_by ? r.closed_by + ", " + r.closed_at : "") },
+        { h: "Last reopened", f: (r) => (r.reopened_at ? r.reopened_by + ": " + r.reopen_reason : "") },
+        { h: "", f: (r) => (r.status === "closed" ? h("button", { class: "btn small", onclick: () => reopen(r.period) }, "Reopen") : "") },
+      ], p.periods),
+      h("p", { class: "hint" }, "Months not listed are open."));
   },
 };
 
@@ -404,9 +516,9 @@ function creditNoteDialog(i) {
 }
 
 // ---------- shell ----------
-const NAV = [["dashboard", "Dashboard"], ["clients", "Clients"], ["inventory", "Inventory"], ["orders", "Orders"], ["invoices", "Invoices"], ["reports", "Reports"]];
+const NAV = [["dashboard", "Dashboard"], ["clients", "Clients"], ["inventory", "Inventory"], ["orders", "Orders"], ["invoices", "Invoices"], ["reports", "Reports"], ["audit", "Audit log"], ["admin", "People"]];
 function renderNav() {
-  $("#nav").replaceChildren(...NAV.map(([id, label]) => h("button", { "aria-current": String(id === view), onclick: () => { view = id; location.hash = id; render(); } }, label)));
+  $("#nav").replaceChildren(...NAV.map(([id, label]) => h("button", { "aria-current": String(id === view), onclick: () => { view = id; offsets[id] = 0; location.hash = id; render(); } }, label)));
 }
 async function render() {
   renderNav();

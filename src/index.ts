@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { createApiKey, createOrg, rotateKeys } from "./services";
 import { mcpEndpoint } from "./mcp";
 import { authenticateAny, mountOAuth, resourceMetadataUrl } from "./oauth";
-import { toolIndex, tools } from "./tools";
+import { executeTool, toolIndex, tools } from "./tools";
 import { HttpError, type Args, type Ctx, type Env } from "./util";
 
 type Vars = { ctx: Ctx };
@@ -65,14 +65,14 @@ app.post("/admin/orgs/:orgId/rotate-keys", adminOnly, async (c) => {
 // Accepts a workspace API key (lgk_…) or an OAuth access token (lga_…). The 401 carries the
 // resource_metadata pointer that lets Claude discover the OAuth server and start sign-in.
 const tenantAuth = async (c: any, next: () => Promise<void>) => {
-  const orgId = await authenticateAny(c.env.DB, bearer(c.req.header("Authorization")));
-  if (!orgId) {
+  const who = await authenticateAny(c.env.DB, bearer(c.req.header("Authorization")));
+  if (!who) {
     const origin = new URL(c.req.url).origin;
     return c.json({ error: "Missing or invalid credentials" }, 401, {
       "WWW-Authenticate": `Bearer realm="ledgerly", resource_metadata="${resourceMetadataUrl(origin)}"`,
     });
   }
-  c.set("ctx", { db: c.env.DB, orgId, env: c.env } satisfies Ctx);
+  c.set("ctx", { db: c.env.DB, orgId: who.orgId, env: c.env, user: who.user } satisfies Ctx);
   await next();
 };
 app.use("/api/*", tenantAuth);
@@ -90,7 +90,7 @@ app.post("/api/tools/:name", async (c) => {
   const tool = toolIndex.get(c.req.param("name"));
   if (!tool) throw new HttpError(404, "Unknown tool");
   const args = ((await c.req.json().catch(() => ({}))) ?? {}) as Args;
-  return c.json(await tool.run(c.get("ctx"), args));
+  return c.json(await executeTool(c.get("ctx"), tool, args));
 });
 
 // ---- MCP (Streamable HTTP, stateless) -------------------------------------------

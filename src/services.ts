@@ -18,6 +18,10 @@ import {
   toMajor as m,
   today,
   uid,
+  pageArgs,
+  pageInfo,
+  dateRange,
+  type CtxUser,
 } from "./util";
 
 const first = async <T>(s: D1PreparedStatement): Promise<T | null> => (await s.first<T>()) ?? null;
@@ -32,6 +36,9 @@ async function runBatch(ctx: Ctx, stmts: D1PreparedStatement[], conflictMsg: str
     // The cash tripwire (cash_guard, migration 0003) fired: the whole batch rolled back.
     if (/CHECK constraint failed: ok = 1/i.test(msg))
       throw new HttpError(409, "Blocked by the cash policy: cash changed while this was being recorded, so it would now go negative. Nothing was recorded.");
+    // The period was closed between the check and the write (the database refuses to post into a closed month).
+    if (/accounting period is closed/i.test(msg))
+      throw new HttpError(409, "That accounting period was closed while this was being recorded. Nothing was recorded. Reopen the period (with a reason) or date it in an open month.");
     if (/CHECK constraint|UNIQUE constraint/i.test(msg)) throw new HttpError(409, conflictMsg);
     throw e;
   }
@@ -44,8 +51,19 @@ async function runBatch(ctx: Ctx, stmts: D1PreparedStatement[], conflictMsg: str
 /** One append-only audit row. Put it in the same batch as the change it describes. */
 function auditStatement(ctx: Ctx, action: string, entityType: string, entityId: string, detail: unknown): D1PreparedStatement {
   return ctx.db
-    .prepare("INSERT INTO audit_log (org_id, action, entity_type, entity_id, detail) VALUES (?,?,?,?,?)")
-    .bind(ctx.orgId, action, entityType, entityId, JSON.stringify(detail));
+    .prepare("INSERT INTO audit_log (org_id, action, entity_type, entity_id, detail, actor, user_id) VALUES (?,?,?,?,?,?,?)")
+    .bind(ctx.orgId, action, entityType, entityId, JSON.stringify(detail), ctx.user?.name ?? "workspace", ctx.user?.id ?? null);
+}
+
+/**
+ * Refuse to post into a month that has been closed. The database re-checks this when an entry is posted
+ * (migration 0004), so this is for the friendly message with the month in it.
+ */
+async function requireOpenPeriod(ctx: Ctx, date: string) {
+  const period = date.slice(0, 7);
+  const p = await first<{ status: string }>(ctx.db.prepare("SELECT status FROM periods WHERE org_id=? AND period=?").bind(ctx.orgId, period));
+  if (p?.status === "closed")
+    throw new HttpError(409, `${period} is closed, so nothing can be posted dated ${date}. Date it in an open month, or reopen ${period} with reopen_period (a reason is required and is logged).`);
 }
 
 type CashPolicy = "block" | "warn" | "allow";
@@ -85,7 +103,7 @@ async function cashCheck(ctx: Ctx, outflow: number, alternative: string): Promis
       guard: [
         ctx.db
           .prepare(
-            `INSERT INTO cash_guard (ok) SELECT CASE WHEN COALESCE((SELECT SUM(debit) - SUM(credit) FROM journal_lines WHERE org_id=? AND account_code=?), 0) >= 0 THEN 1 ELSE 0 END`,
+            `INSERT INTO cash_guard (ok) SELECT CASE WHEN COALESCE((SELECT SUM(debit) - SUM(credit) FROM posted_lines WHERE org_id=? AND account_code=?), 0) >= 0 THEN 1 ELSE 0 END`,
           )
           .bind(ctx.orgId, ACCOUNT.CASH),
         ctx.db.prepare("DELETE FROM cash_guard"),
@@ -96,48 +114,108 @@ async function cashCheck(ctx: Ctx, outflow: number, alternative: string): Promis
   return none;
 }
 
+async function requireNamedUsers(ctx: Ctx): Promise<boolean> {
+  const r = await first<{ v: number }>(ctx.db.prepare("SELECT require_named_users AS v FROM org_settings WHERE org_id=?").bind(ctx.orgId));
+  return r?.v === 1;
+}
+
+/** Called before a write made with the shared workspace key: refuses it when the workspace requires named users. */
+export async function guardSharedKey(ctx: Ctx) {
+  if (await requireNamedUsers(ctx))
+    throw new HttpError(403, "This workspace requires named users: the shared workspace key can no longer post or change anything. Sign in with your own user key (an admin can create one with create_user).");
+}
+
 export async function getSettings(ctx: Ctx) {
-  return { cash_policy: await cashPolicy(ctx), cash_policies: CASH_POLICIES };
+  return { cash_policy: await cashPolicy(ctx), cash_policies: CASH_POLICIES, require_named_users: await requireNamedUsers(ctx) };
 }
 
 export async function updateSettings(ctx: Ctx, a: Args) {
   const policy = optStr(a, "cash_policy");
-  if (policy === undefined) throw new HttpError(400, `Nothing to change: pass "cash_policy" (block, warn or allow)`);
-  if (!CASH_POLICIES.includes(policy as CashPolicy)) throw new HttpError(400, `"cash_policy" must be block, warn or allow`);
-  const before = await cashPolicy(ctx);
-  await ctx.db.batch([
-    ctx.db
-      .prepare(
-        `INSERT INTO org_settings (org_id, cash_policy) VALUES (?,?)
-         ON CONFLICT(org_id) DO UPDATE SET cash_policy=excluded.cash_policy, updated_at=datetime('now')`,
-      )
-      .bind(ctx.orgId, policy),
-    auditStatement(ctx, "update", "settings", ctx.orgId, { cash_policy: { from: before, to: policy } }),
-  ]);
+  const rn = a["require_named_users"];
+  if (policy === undefined && (rn === undefined || rn === null))
+    throw new HttpError(400, `Nothing to change: pass "cash_policy" (block, warn or allow) and/or "require_named_users" (true or false)`);
+  if (policy !== undefined && !CASH_POLICIES.includes(policy as CashPolicy)) throw new HttpError(400, `"cash_policy" must be block, warn or allow`);
+  if (rn !== undefined && rn !== null && typeof rn !== "boolean") throw new HttpError(400, `"require_named_users" must be true or false`);
+  const beforePolicy = await cashPolicy(ctx);
+  const beforeRn = await requireNamedUsers(ctx);
+  const newPolicy = (policy as CashPolicy | undefined) ?? beforePolicy;
+  const newRn = typeof rn === "boolean" ? rn : beforeRn;
+  if (newRn && !beforeRn) {
+    const admins = await first<{ n: number }>(ctx.db.prepare("SELECT COUNT(*) AS n FROM users WHERE org_id=? AND active=1 AND role='admin'").bind(ctx.orgId));
+    if (!admins?.n) throw new HttpError(409, "Create at least one admin user first (create_user with role admin), otherwise nobody could manage the workspace once the shared key is switched off.");
+  }
+  const changes: Record<string, { from: unknown; to: unknown }> = {};
+  if (newPolicy !== beforePolicy) changes.cash_policy = { from: beforePolicy, to: newPolicy };
+  if (newRn !== beforeRn) changes.require_named_users = { from: beforeRn, to: newRn };
+  if (Object.keys(changes).length)
+    await ctx.db.batch([
+      ctx.db
+        .prepare(
+          `INSERT INTO org_settings (org_id, cash_policy, require_named_users) VALUES (?,?,?)
+           ON CONFLICT(org_id) DO UPDATE SET cash_policy=excluded.cash_policy, require_named_users=excluded.require_named_users, updated_at=datetime('now')`,
+        )
+        .bind(ctx.orgId, newPolicy, newRn ? 1 : 0),
+      auditStatement(ctx, "update", "settings", ctx.orgId, changes),
+    ]);
   return getSettings(ctx);
 }
 
+/**
+ * Who did what, when: edits and corrections from the audit log together with a "create" row for every
+ * order, invoice, payment, stock movement, credit note and posted journal entry. Newest first.
+ * Filters: user (name, id, or "workspace" for the shared key), from/to (dates), document (an id or an
+ * invoice / credit note number: matches the document itself and everything that belongs to it),
+ * entity_type, entity_id.
+ */
 export async function getAuditLog(ctx: Ctx, a: Args) {
-  const limit = Math.min(optInt(a, "limit", 1, 50), 200);
+  const page = pageArgs(a);
+  const { from, to } = dateRange(a);
   const entityType = optStr(a, "entity_type");
   const entityId = optStr(a, "entity_id");
-  const rows = await all<{ id: number; at: string; actor: string; action: string; entity_type: string; entity_id: string; detail: string }>(
+  const userRef = optStr(a, "user");
+  const docRef = optStr(a, "document");
+
+  const where: string[] = ["org_id=?", "substr(at,1,10) BETWEEN ? AND ?"];
+  const params: unknown[] = [ctx.orgId, from, to];
+  if (entityType) { where.push("entity_type=?"); params.push(entityType); }
+  if (entityId) { where.push("entity_id=?"); params.push(entityId); }
+  if (userRef) {
+    if (userRef.toLowerCase() === "workspace") where.push("user_id IS NULL");
+    else {
+      const u = await first<{ id: string }>(ctx.db.prepare("SELECT id FROM users WHERE org_id=? AND (id=? OR lower(name)=lower(?))").bind(ctx.orgId, userRef, userRef));
+      if (!u) throw new HttpError(404, `User "${userRef}" not found`);
+      where.push("user_id=?");
+      params.push(u.id);
+    }
+  }
+  if (docRef) {
+    // an invoice or credit note number stands for the document's id
+    const byNumber =
+      (await first<{ id: string }>(ctx.db.prepare("SELECT id FROM invoices WHERE org_id=? AND number=?").bind(ctx.orgId, docRef))) ??
+      (await first<{ id: string }>(ctx.db.prepare("SELECT id FROM credit_notes WHERE org_id=? AND number=?").bind(ctx.orgId, docRef)));
+    const doc = byNumber?.id ?? docRef;
+    where.push("(entity_id=? OR ref_id=?)");
+    params.push(doc, doc);
+  }
+  const clause = where.join(" AND ");
+  const total = (await first<{ n: number }>(ctx.db.prepare(`SELECT COUNT(*) AS n FROM audit_events WHERE ${clause}`).bind(...params)))?.n ?? 0;
+  const rows = await all<{ at: string; actor: string; action: string; entity_type: string; entity_id: string; ref_id: string | null; detail: string }>(
     ctx.db
-      .prepare(
-        `SELECT id, at, actor, action, entity_type, entity_id, detail FROM audit_log
-         WHERE org_id=? ${entityType ? "AND entity_type=?" : ""} ${entityId ? "AND entity_id=?" : ""} ORDER BY id DESC LIMIT ?`,
-      )
-      .bind(...[ctx.orgId, ...(entityType ? [entityType] : []), ...(entityId ? [entityId] : []), limit]),
+      .prepare(`SELECT at, actor, action, entity_type, entity_id, ref_id, detail FROM audit_events WHERE ${clause} ORDER BY at DESC, seq DESC LIMIT ? OFFSET ?`)
+      .bind(...params, page.limit, page.offset),
   );
   return {
     entries: rows.map((r) => ({
       at: r.at,
+      user: r.actor,
       actor: r.actor,
       action: r.action,
       entity_type: r.entity_type,
       entity_id: r.entity_id,
+      ...(r.ref_id ? { related_to: r.ref_id } : {}),
       detail: JSON.parse(r.detail) as unknown,
     })),
+    ...pageInfo(total, page, rows.length),
   };
 }
 
@@ -183,10 +261,31 @@ export async function rotateKeys(db: D1Database, orgId: string, label: string) {
   return { org_id: orgId, api_key: apiKey, note: "All previous keys and connected-app sign-ins were revoked. Store this key now. It is not shown again." };
 }
 
-export async function authenticate(db: D1Database, token: string | null): Promise<string | null> {
+/** Who is calling: the workspace, and the named user behind the key (null = the shared workspace key). */
+export interface Identity {
+  orgId: string;
+  user: CtxUser | null;
+}
+
+/** Turn a key's user columns into an Identity. A deactivated user's key no longer works. */
+export function identityOf(row: { org_id: string; user_id: string | null; user_name: string | null; user_role: string | null; user_active: number | null } | null): Identity | null {
+  if (!row) return null;
+  if (!row.user_id) return { orgId: row.org_id, user: null };
+  if (!row.user_active) return null;
+  return { orgId: row.org_id, user: { id: row.user_id, name: row.user_name ?? "user", role: row.user_role === "admin" ? "admin" : "member" } };
+}
+
+export async function authenticate(db: D1Database, token: string | null): Promise<Identity | null> {
   if (!token) return null;
-  const row = await first<{ org_id: string }>(db.prepare("SELECT org_id FROM api_keys WHERE key_hash=?").bind(await sha256Hex(token)));
-  return row?.org_id ?? null;
+  const row = await first<{ org_id: string; user_id: string | null; user_name: string | null; user_role: string | null; user_active: number | null }>(
+    db
+      .prepare(
+        `SELECT k.org_id, k.user_id, u.name AS user_name, u.role AS user_role, u.active AS user_active
+         FROM api_keys k LEFT JOIN users u ON u.id = k.user_id WHERE k.key_hash=?`,
+      )
+      .bind(await sha256Hex(token)),
+  );
+  return identityOf(row);
 }
 
 // ===========================================================================
@@ -277,14 +376,19 @@ export async function getClient(ctx: Ctx, a: Args) {
 
 export async function listClients(ctx: Ctx, a: Args) {
   const status = optStr(a, "status");
+  const page = pageArgs(a);
+  const { from, to } = dateRange(a); // by the day the client was added
+  const where = `c.org_id=? ${status ? "AND c.status=?" : ""} AND substr(c.created_at,1,10) BETWEEN ? AND ?`;
+  const params = [ctx.orgId, ...(status ? [status] : []), from, to];
+  const total = (await first<{ n: number }>(ctx.db.prepare(`SELECT COUNT(*) AS n FROM clients c WHERE ${where}`).bind(...params)))?.n ?? 0;
   const rows = await all<{ id: string; name: string; email: string | null; status: string; created_at: string; credit_balance: number; documents_outstanding: number }>(
     ctx.db
       .prepare(
         `SELECT c.id, c.name, c.email, c.status, c.created_at, c.credit_balance,
                 (SELECT COUNT(*) FROM client_documents d WHERE d.client_id=c.id AND d.status!='approved') AS documents_outstanding
-         FROM clients c WHERE c.org_id=? ${status ? "AND c.status=?" : ""} ORDER BY c.name`,
+         FROM clients c WHERE ${where} ORDER BY c.name, c.rowid LIMIT ? OFFSET ?`,
       )
-      .bind(...(status ? [ctx.orgId, status] : [ctx.orgId])),
+      .bind(...params, page.limit, page.offset),
   );
   const blocking = await blockingDocuments(ctx);
   return {
@@ -299,6 +403,7 @@ export async function listClients(ctx: Ctx, a: Args) {
       days_pending: r.status === "approved" ? null : daysSince(r.created_at),
       blocking_documents: r.status === "approved" ? [] : (blocking.get(r.id) ?? []),
     })),
+    ...pageInfo(total, page, rows.length),
   };
 }
 
@@ -452,6 +557,7 @@ export async function receiveStock(ctx: Ctx, a: Args) {
   const unitCost = reqMoney(a, "unit_cost", true);
   const onCredit = a["on_credit"] === true;
   const date = optDate(a, "date") ?? today();
+  await requireOpenPeriod(ctx, date);
   const total = qty * unitCost;
   const newQty = p.stock_qty + qty;
   const newCost = Math.round((p.stock_qty * p.unit_cost + qty * unitCost) / newQty);
@@ -460,8 +566,8 @@ export async function receiveStock(ctx: Ctx, a: Args) {
     ctx,
     [
       ctx.db.prepare("UPDATE products SET stock_qty=?, unit_cost=? WHERE id=? AND org_id=?").bind(newQty, newCost, p.id, ctx.orgId),
-      ctx.db.prepare("INSERT INTO stock_movements (org_id, product_id, qty_change, reason) VALUES (?,?,?,?)").bind(ctx.orgId, p.id, qty, "purchase"),
-      ...journalStatements(ctx.db, ctx.orgId, {
+      ctx.db.prepare("INSERT INTO stock_movements (org_id, product_id, qty_change, reason, created_by) VALUES (?,?,?,?,?)").bind(ctx.orgId, p.id, qty, "purchase", ctx.user?.id ?? null),
+      ...journalStatements(ctx, {
         date,
         memo: `Stock received: ${qty} x ${p.sku}${onCredit ? " (on credit)" : ""}`,
         refType: "purchase",
@@ -529,7 +635,7 @@ export async function createOrder(ctx: Ctx, a: Args) {
   }
   const orderId = uid();
   await ctx.db.batch([
-    ctx.db.prepare("INSERT INTO orders (id, org_id, client_id) VALUES (?,?,?)").bind(orderId, ctx.orgId, client.id),
+    ctx.db.prepare("INSERT INTO orders (id, org_id, client_id, created_by) VALUES (?,?,?,?)").bind(orderId, ctx.orgId, client.id, ctx.user?.id ?? null),
     ...resolved.map(({ p, qty }) =>
       ctx.db.prepare("INSERT INTO order_items (order_id, product_id, qty, unit_price) VALUES (?,?,?,?)").bind(orderId, p.id, qty, p.unit_price),
     ),
@@ -543,12 +649,17 @@ export async function getOrder(ctx: Ctx, a: Args) {
 
 export async function listOrders(ctx: Ctx, a: Args) {
   const status = optStr(a, "status");
+  const clientRef = optStr(a, "client");
+  const client = clientRef ? await resolveClient(ctx, clientRef) : null;
+  const page = pageArgs(a);
+  const { from, to } = dateRange(a); // by the day the order was placed
+  const where = `org_id=? ${status ? "AND status=?" : ""} ${client ? "AND client_id=?" : ""} AND substr(created_at,1,10) BETWEEN ? AND ?`;
+  const params = [ctx.orgId, ...(status ? [status] : []), ...(client ? [client.id] : []), from, to];
+  const total = (await first<{ n: number }>(ctx.db.prepare(`SELECT COUNT(*) AS n FROM orders WHERE ${where}`).bind(...params)))?.n ?? 0;
   const rows = await all<{ id: string }>(
-    ctx.db
-      .prepare(`SELECT id FROM orders WHERE org_id=? ${status ? "AND status=?" : ""} ORDER BY created_at DESC, rowid DESC LIMIT 100`)
-      .bind(...(status ? [ctx.orgId, status] : [ctx.orgId])),
+    ctx.db.prepare(`SELECT id FROM orders WHERE ${where} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?`).bind(...params, page.limit, page.offset),
   );
-  return { orders: await Promise.all(rows.map((r) => orderView(ctx, r.id))) };
+  return { orders: await Promise.all(rows.map((r) => orderView(ctx, r.id))), ...pageInfo(total, page, rows.length) };
 }
 
 export async function cancelOrder(ctx: Ctx, a: Args) {
@@ -637,16 +748,16 @@ function invoiceStatements(
     ctx.db.prepare("UPDATE orgs SET invoice_seq = invoice_seq + 1 WHERE id=?").bind(ctx.orgId),
     ctx.db
       .prepare(
-        `INSERT INTO invoices (id, org_id, number, client_id, order_id, issue_date, due_date, total)
-         VALUES (?, ?, (SELECT 'INV-' || printf('%05d', invoice_seq) FROM orgs WHERE id=?), ?, ?, ?, ?, ?)`,
+        `INSERT INTO invoices (id, org_id, number, client_id, order_id, issue_date, due_date, total, created_by, created_at)
+         VALUES (?, ?, (SELECT 'INV-' || printf('%05d', invoice_seq) FROM orgs WHERE id=?), ?, ?, ?, ?, ?, ?, datetime('now'))`,
       )
-      .bind(inv.id, ctx.orgId, ctx.orgId, inv.clientId, inv.orderId ?? null, inv.issueDate, inv.dueDate, total),
+      .bind(inv.id, ctx.orgId, ctx.orgId, inv.clientId, inv.orderId ?? null, inv.issueDate, inv.dueDate, total, ctx.user?.id ?? null),
     ...inv.items.map((x) =>
       ctx.db
         .prepare("INSERT INTO invoice_items (invoice_id, description, qty, unit_price, product_id, unit_cost) VALUES (?,?,?,?,?,?)")
         .bind(inv.id, x.description, x.qty, x.unit_price, x.product_id ?? null, x.unit_cost ?? null),
     ),
-    ...journalStatements(ctx.db, ctx.orgId, {
+    ...journalStatements(ctx, {
       date: inv.issueDate,
       memo: "Invoice issued",
       refType: "invoice",
@@ -665,6 +776,7 @@ export async function createInvoice(ctx: Ctx, a: Args) {
   }));
   const issueDate = optDate(a, "issue_date") ?? today();
   const dueDate = addDays(issueDate, optInt(a, "terms_days", 0, 30));
+  await requireOpenPeriod(ctx, issueDate);
   const id = uid();
   await runBatch(ctx, invoiceStatements(ctx, { id, clientId: client.id, issueDate, dueDate, items }), "Could not create invoice");
   return invoiceView(ctx, id);
@@ -685,6 +797,7 @@ export async function fulfillOrder(ctx: Ctx, a: Args) {
   );
   const issueDate = optDate(a, "date") ?? today();
   const dueDate = addDays(issueDate, optInt(a, "terms_days", 0, 30));
+  await requireOpenPeriod(ctx, issueDate);
   const invoiceId = uid();
   const cogs = lines.reduce((s, l) => s + l.qty * l.unit_cost, 0);
 
@@ -693,7 +806,7 @@ export async function fulfillOrder(ctx: Ctx, a: Args) {
     [
       ...lines.flatMap((l) => [
         ctx.db.prepare("UPDATE products SET stock_qty = stock_qty - ? WHERE id=? AND org_id=?").bind(l.qty, l.product_id, ctx.orgId),
-        ctx.db.prepare("INSERT INTO stock_movements (org_id, product_id, qty_change, reason, ref_id) VALUES (?,?,?,?,?)").bind(ctx.orgId, l.product_id, -l.qty, "sale", orderId),
+        ctx.db.prepare("INSERT INTO stock_movements (org_id, product_id, qty_change, reason, ref_id, created_by) VALUES (?,?,?,?,?,?)").bind(ctx.orgId, l.product_id, -l.qty, "sale", orderId, ctx.user?.id ?? null),
       ]),
       ctx.db.prepare("UPDATE orders SET status='fulfilled', invoice_id=? WHERE id=? AND org_id=?").bind(invoiceId, orderId, ctx.orgId),
       ...invoiceStatements(ctx, {
@@ -704,7 +817,7 @@ export async function fulfillOrder(ctx: Ctx, a: Args) {
         dueDate,
         items: lines.map((l) => ({ description: `${l.name} (${l.sku})`, qty: l.qty, unit_price: l.unit_price, product_id: l.product_id, unit_cost: l.unit_cost })),
       }),
-      ...journalStatements(ctx.db, ctx.orgId, {
+      ...journalStatements(ctx, {
         date: issueDate,
         memo: "Cost of goods sold",
         refType: "order",
@@ -735,15 +848,16 @@ export async function listInvoices(ctx: Ctx, a: Args) {
     void: "i.status='void'",
   };
   if (status && !statusSql[status]) throw new HttpError(400, `"status" must be one of ${Object.keys(statusSql).join(", ")}`);
+  const page = pageArgs(a);
+  const { from, to } = dateRange(a); // by issue date
+  const where = `i.org_id=? ${status ? "AND " + statusSql[status] : ""} ${client ? "AND i.client_id=?" : ""}
+         ${overdueOnly ? "AND i.status IN ('open','partial') AND i.due_date < ?" : ""} AND i.issue_date BETWEEN ? AND ?`;
+  const params = [ctx.orgId, ...(client ? [client.id] : []), ...(overdueOnly ? [today()] : []), from, to];
+  const total = (await first<{ n: number }>(ctx.db.prepare(`SELECT COUNT(*) AS n FROM invoices i WHERE ${where}`).bind(...params)))?.n ?? 0;
   const rows = await all<InvoiceRow>(
-    ctx.db
-      .prepare(
-        `${INVOICE_SELECT} WHERE i.org_id=? ${status ? "AND " + statusSql[status] : ""} ${client ? "AND i.client_id=?" : ""}
-         ${overdueOnly ? "AND i.status IN ('open','partial') AND i.due_date < ?" : ""} ORDER BY i.issue_date DESC, i.number DESC LIMIT 200`,
-      )
-      .bind(...[ctx.orgId, ...(client ? [client.id] : []), ...(overdueOnly ? [today()] : [])]),
+    ctx.db.prepare(`${INVOICE_SELECT} WHERE ${where} ORDER BY i.issue_date DESC, i.number DESC LIMIT ? OFFSET ?`).bind(...params, page.limit, page.offset),
   );
-  return { invoices: rows.map(invoiceSummary) };
+  return { invoices: rows.map(invoiceSummary), ...pageInfo(total, page, rows.length) };
 }
 
 export async function voidInvoice(ctx: Ctx, a: Args) {
@@ -751,12 +865,13 @@ export async function voidInvoice(ctx: Ctx, a: Args) {
   if (i.status === "void") throw new HttpError(409, "Invoice is already void");
   if (i.paid > 0) throw new HttpError(409, "This invoice has payments recorded, so it cannot be voided. Issue a credit note (issue_credit_note) instead.");
   if (i.credited > 0) throw new HttpError(409, "This invoice already has credit notes, so it cannot be voided");
+  await requireOpenPeriod(ctx, today());
   if (i.order_id) throw new HttpError(409, "This invoice came from a fulfilled order. Voiding it would leave stock and cost of goods sold wrong, so it is not allowed. Issue a credit note (issue_credit_note) instead.");
   await runBatch(
     ctx,
     [
       ctx.db.prepare("UPDATE invoices SET status='void' WHERE id=? AND org_id=? AND paid=0 AND credited=0").bind(i.id, ctx.orgId),
-      ...journalStatements(ctx.db, ctx.orgId, {
+      ...journalStatements(ctx, {
         date: today(),
         memo: `Void ${i.number}`,
         refType: "invoice_void",
@@ -777,14 +892,15 @@ export async function recordPayment(ctx: Ctx, a: Args) {
   const balance = invoiceBalance(i);
   if (balance <= 0) throw new HttpError(409, `${i.number} is already fully ${i.credited > 0 && i.paid + i.credited >= i.total ? "settled" : "paid"}`);
   if (amount > balance) throw new HttpError(409, `Payment of ${m(amount)} exceeds the balance of ${m(balance)} on ${i.number}`);
+  await requireOpenPeriod(ctx, date);
   await runBatch(
     ctx,
     [
-      ctx.db.prepare("INSERT INTO payments (id, org_id, invoice_id, amount, method, date) VALUES (?,?,?,?,?,?)").bind(uid(), ctx.orgId, i.id, amount, optStr(a, "method") ?? null, date),
+      ctx.db.prepare("INSERT INTO payments (id, org_id, invoice_id, amount, method, date, created_by) VALUES (?,?,?,?,?,?,?)").bind(uid(), ctx.orgId, i.id, amount, optStr(a, "method") ?? null, date, ctx.user?.id ?? null),
       ctx.db
         .prepare("UPDATE invoices SET paid = paid + ?1, status = CASE WHEN paid + ?1 + credited >= total THEN 'paid' ELSE 'partial' END WHERE id=?2 AND org_id=?3")
         .bind(amount, i.id, ctx.orgId),
-      ...journalStatements(ctx.db, ctx.orgId, {
+      ...journalStatements(ctx, {
         date,
         memo: `Payment received for ${i.number}`,
         refType: "payment",
@@ -841,6 +957,7 @@ export async function issueCreditNote(ctx: Ctx, a: Args) {
   const reason = reqStr(a, "reason");
   const date = optDate(a, "date") ?? today();
   if (inv.status === "void") throw new HttpError(409, `${inv.number} is void: there is nothing to credit`);
+  await requireOpenPeriod(ctx, date);
 
   const lines = await all<{ id: number; description: string; qty: number; unit_price: number; product_id: string | null; unit_cost: number | null; credited_qty: number }>(
     ctx.db.prepare("SELECT id, description, qty, unit_price, product_id, unit_cost, credited_qty FROM invoice_items WHERE invoice_id=? ORDER BY id").bind(inv.id),
@@ -891,10 +1008,10 @@ export async function issueCreditNote(ctx: Ctx, a: Args) {
       ctx.db.prepare("UPDATE orgs SET credit_note_seq = credit_note_seq + 1 WHERE id=?").bind(ctx.orgId),
       ctx.db
         .prepare(
-          `INSERT INTO credit_notes (id, org_id, number, invoice_id, client_id, date, reason, total, applied, client_credit, stock_returned)
-           VALUES (?, ?, (SELECT 'CN-' || printf('%05d', credit_note_seq) FROM orgs WHERE id=?), ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO credit_notes (id, org_id, number, invoice_id, client_id, date, reason, total, applied, client_credit, stock_returned, created_by)
+           VALUES (?, ?, (SELECT 'CN-' || printf('%05d', credit_note_seq) FROM orgs WHERE id=?), ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .bind(id, ctx.orgId, ctx.orgId, inv.id, inv.client_id, date, reason, total, applied, clientCredit, returnStock ? 1 : 0),
+        .bind(id, ctx.orgId, ctx.orgId, inv.id, inv.client_id, date, reason, total, applied, clientCredit, returnStock ? 1 : 0, ctx.user?.id ?? null),
       ...chosen.flatMap((c) => {
         const back = returnStock && c.line.product_id !== null;
         return [
@@ -915,8 +1032,8 @@ export async function issueCreditNote(ctx: Ctx, a: Args) {
                   )
                   .bind(c.qty, c.line.unit_cost, c.line.product_id, ctx.orgId),
                 ctx.db
-                  .prepare("INSERT INTO stock_movements (org_id, product_id, qty_change, reason, ref_id) VALUES (?,?,?,?,?)")
-                  .bind(ctx.orgId, c.line.product_id, c.qty, "return", id),
+                  .prepare("INSERT INTO stock_movements (org_id, product_id, qty_change, reason, ref_id, created_by) VALUES (?,?,?,?,?,?)")
+                  .bind(ctx.orgId, c.line.product_id, c.qty, "return", id, ctx.user?.id ?? null),
               ]
             : []),
         ];
@@ -926,7 +1043,7 @@ export async function issueCreditNote(ctx: Ctx, a: Args) {
         .prepare("UPDATE invoices SET credited = credited + ?1, status = CASE WHEN ?1 > 0 AND paid + credited + ?1 >= total THEN 'paid' ELSE status END WHERE id=?2 AND org_id=?3")
         .bind(applied, inv.id, ctx.orgId),
       ...(clientCredit > 0 ? [ctx.db.prepare("UPDATE clients SET credit_balance = credit_balance + ? WHERE id=? AND org_id=?").bind(clientCredit, inv.client_id, ctx.orgId)] : []),
-      ...journalStatements(ctx.db, ctx.orgId, {
+      ...journalStatements(ctx, {
         date,
         memo: `Credit note for ${inv.number}: ${reason}`,
         refType: "credit_note",
@@ -953,13 +1070,16 @@ export async function issueCreditNote(ctx: Ctx, a: Args) {
 export async function recordOwnerInvestment(ctx: Ctx, a: Args) {
   const amount = reqMoney(a, "amount");
   const date = optDate(a, "date") ?? today();
-  await ctx.db.batch(
-    journalStatements(ctx.db, ctx.orgId, {
+  await requireOpenPeriod(ctx, date);
+  await runBatch(
+    ctx,
+    journalStatements(ctx, {
       date,
       memo: optStr(a, "memo") ?? "Owner investment",
       refType: "capital",
       lines: [{ account: ACCOUNT.CASH, debit: amount }, { account: ACCOUNT.EQUITY, credit: amount }],
     }),
+    "Could not record the owner investment",
   );
   return { recorded: true, amount: m(amount), date };
 }
@@ -972,11 +1092,12 @@ export async function recordExpense(ctx: Ctx, a: Args) {
   if (acct.type !== "expense") throw new HttpError(400, `Account ${code} (${acct.name}) is not an expense account`);
   const onCredit = optStr(a, "paid_from") === "payable";
   const date = optDate(a, "date") ?? today();
+  await requireOpenPeriod(ctx, date);
   const cash = onCredit ? { guard: [], warnings: [] as string[] } : await cashCheck(ctx, amount, "record the expense as payable (paid_from: payable)");
   await runBatch(
     ctx,
     [
-      ...journalStatements(ctx.db, ctx.orgId, {
+      ...journalStatements(ctx, {
         date,
         memo: reqStr(a, "description"),
         refType: "expense",
@@ -999,6 +1120,7 @@ export async function recordExpense(ctx: Ctx, a: Args) {
 export async function paySupplier(ctx: Ctx, a: Args) {
   const amount = reqMoney(a, "amount");
   const date = optDate(a, "date") ?? today();
+  await requireOpenPeriod(ctx, date);
   const bal = await accountNet(ctx, ACCOUNT.AP);
   const owed = -bal; // liabilities carry credit balances
   if (amount > owed) throw new HttpError(409, `Payment of ${m(amount)} exceeds accounts payable of ${m(Math.max(owed, 0))}`);
@@ -1006,7 +1128,7 @@ export async function paySupplier(ctx: Ctx, a: Args) {
   await runBatch(
     ctx,
     [
-      ...journalStatements(ctx.db, ctx.orgId, {
+      ...journalStatements(ctx, {
         date,
         memo: optStr(a, "memo") ?? "Supplier payment",
         refType: "supplier_payment",
@@ -1053,9 +1175,10 @@ export async function reverseJournalEntry(ctx: Ctx, a: Args) {
   const reason = reqStr(a, "reason");
   const date = optDate(a, "date") ?? today();
   const orig = await first<{ id: string; memo: string; ref_type: string | null }>(
-    ctx.db.prepare("SELECT id, memo, ref_type FROM journal_entries WHERE id=? AND org_id=?").bind(entryId, ctx.orgId),
+    ctx.db.prepare("SELECT id, memo, ref_type FROM journal_entries WHERE id=? AND org_id=? AND status='posted'").bind(entryId, ctx.orgId),
   );
   if (!orig) throw new HttpError(404, `Journal entry "${entryId}" not found`);
+  await requireOpenPeriod(ctx, date);
   if (orig.ref_type && NOT_REVERSIBLE[orig.ref_type]) throw new HttpError(409, `This entry cannot be reversed on its own. ${NOT_REVERSIBLE[orig.ref_type]}`);
   if (await first(ctx.db.prepare("SELECT id FROM journal_entries WHERE org_id=? AND reverses_entry_id=?").bind(ctx.orgId, orig.id)))
     throw new HttpError(409, "This entry has already been reversed");
@@ -1071,12 +1194,14 @@ export async function reverseJournalEntry(ctx: Ctx, a: Args) {
     ctx,
     [
       ctx.db
-        .prepare("INSERT INTO journal_entries (id, org_id, date, memo, ref_type, ref_id, reverses_entry_id, reason) VALUES (?,?,?,?,?,?,?,?)")
-        .bind(id, ctx.orgId, date, `Reversal of: ${orig.memo}`, "reversal", orig.id, orig.id, reason),
+        .prepare("INSERT INTO journal_entries (id, org_id, date, memo, ref_type, ref_id, reverses_entry_id, reason, created_by) VALUES (?,?,?,?,?,?,?,?,?)")
+        .bind(id, ctx.orgId, date, `Reversal of: ${orig.memo}`, "reversal", orig.id, orig.id, reason, ctx.user?.id ?? null),
       // copied line by line from the original with debit and credit swapped, so it balances by construction
       ctx.db
         .prepare("INSERT INTO journal_lines (entry_id, org_id, account_code, debit, credit) SELECT ?, org_id, account_code, credit, debit FROM journal_lines WHERE entry_id=? AND org_id=? ORDER BY id")
         .bind(id, orig.id, ctx.orgId),
+      // the database checks that it balances and that the month is open when it is posted
+      ctx.db.prepare("UPDATE journal_entries SET status='posted' WHERE id=? AND org_id=?").bind(id, ctx.orgId),
       ...cash.guard,
       auditStatement(ctx, "reverse", "journal_entry", orig.id, { reversal_entry_id: id, reason, date }),
     ],
@@ -1101,15 +1226,22 @@ export async function reverseJournalEntry(ctx: Ctx, a: Args) {
 }
 
 export async function getJournal(ctx: Ctx, a: Args) {
-  const limit = Math.min(optInt(a, "limit", 1, 20), 100);
-  const entries = await all<{ id: string; date: string; memo: string; ref_type: string | null; reverses_entry_id: string | null; reason: string | null; reversed_by: string | null }>(
+  const page = pageArgs(a);
+  const { from, to } = dateRange(a); // by the entry's own date
+  const where = "e.org_id=? AND e.status='posted' AND e.date BETWEEN ? AND ?";
+  const total = (await first<{ n: number }>(ctx.db.prepare(`SELECT COUNT(*) AS n FROM journal_entries e WHERE ${where}`).bind(ctx.orgId, from, to)))?.n ?? 0;
+  const entries = await all<{
+    id: string; date: string; memo: string; ref_type: string | null; reverses_entry_id: string | null; reason: string | null;
+    reversed_by: string | null; created_by: string | null; created_at: string;
+  }>(
     ctx.db
       .prepare(
-        `SELECT e.id, e.date, e.memo, e.ref_type, e.reverses_entry_id, e.reason,
+        `SELECT e.id, e.date, e.memo, e.ref_type, e.reverses_entry_id, e.reason, e.created_at, u.name AS created_by,
                 (SELECT r.id FROM journal_entries r WHERE r.org_id=e.org_id AND r.reverses_entry_id=e.id) AS reversed_by
-         FROM journal_entries e WHERE e.org_id=? ORDER BY e.date DESC, e.created_at DESC, e.rowid DESC LIMIT ?`,
+         FROM journal_entries e LEFT JOIN users u ON u.id=e.created_by
+         WHERE ${where} ORDER BY e.date DESC, e.created_at DESC, e.rowid DESC LIMIT ? OFFSET ?`,
       )
-      .bind(ctx.orgId, limit),
+      .bind(ctx.orgId, from, to, page.limit, page.offset),
   );
   const out = [];
   for (const e of entries) {
@@ -1126,12 +1258,14 @@ export async function getJournal(ctx: Ctx, a: Args) {
       date: e.date,
       memo: e.memo,
       type: e.ref_type,
+      created_by: e.created_by ?? "workspace",
+      created_at: e.created_at,
       ...(e.reverses_entry_id ? { reverses_entry_id: e.reverses_entry_id, reason: e.reason } : {}),
       ...(e.reversed_by ? { reversed_by: e.reversed_by } : {}),
       lines: lines.map((l) => ({ account: `${l.account_code} ${l.name}`, debit: m(l.debit), credit: m(l.credit) })),
     });
   }
-  return { entries: out };
+  return { entries: out, ...pageInfo(total, page, entries.length) };
 }
 
 // ===========================================================================
@@ -1147,9 +1281,8 @@ async function accountBalances(ctx: Ctx, from = "0000-01-01", to = "9999-12-31")
         `SELECT a.code, a.name, a.type, COALESCE(SUM(l.debit),0) AS debit, COALESCE(SUM(l.credit),0) AS credit
          FROM accounts a
          LEFT JOIN (
-           SELECT jl.account_code, jl.debit, jl.credit FROM journal_lines jl
-           JOIN journal_entries je ON je.id = jl.entry_id
-           WHERE jl.org_id=?1 AND je.date >= ?2 AND je.date <= ?3
+           SELECT account_code, debit, credit FROM posted_lines
+           WHERE org_id=?1 AND date >= ?2 AND date <= ?3
          ) l ON l.account_code = a.code
          WHERE a.org_id=?1 GROUP BY a.code, a.name, a.type ORDER BY a.code`,
       )
@@ -1277,5 +1410,268 @@ export async function dashboard(ctx: Ctx) {
     clients_by_status: Object.fromEntries(clients.map((c) => [c.status, c.n])),
     onboarding_attention: stuck.map((c) => ({ client: c.name, client_id: c.id, status: c.status, days_pending: daysSince(c.created_at), blocking_documents: blocking.get(c.id) ?? [] })),
     warnings,
+  };
+}
+
+// ===========================================================================
+// Named users (P0-7)
+// ===========================================================================
+
+interface UserRow { id: string; name: string; email: string | null; role: string; active: number; created_at: string; deactivated_at: string | null }
+
+async function resolveUser(ctx: Ctx, ref: string): Promise<UserRow> {
+  const u = await first<UserRow>(
+    ctx.db.prepare("SELECT id, name, email, role, active, created_at, deactivated_at FROM users WHERE org_id=? AND (id=? OR lower(name)=lower(?))").bind(ctx.orgId, ref, ref),
+  );
+  if (!u) throw new HttpError(404, `User "${ref}" not found`);
+  return u;
+}
+
+const userOut = (u: UserRow) => ({ user_id: u.id, name: u.name, email: u.email, role: u.role, active: u.active === 1, created_at: u.created_at, ...(u.deactivated_at ? { deactivated_at: u.deactivated_at } : {}) });
+
+const KEY_NOTE = "Store this key now. It is not shown again. The person signs in with it (web app or the Claude connector) and everything they do is recorded under their name.";
+
+export async function whoami(ctx: Ctx) {
+  const org = await first<{ name: string }>(ctx.db.prepare("SELECT name FROM orgs WHERE id=?").bind(ctx.orgId));
+  return {
+    workspace: org?.name,
+    signed_in_as: ctx.user ? ctx.user.name : "workspace (the shared workspace key)",
+    user_id: ctx.user?.id ?? null,
+    role: ctx.user ? ctx.user.role : "admin",
+    require_named_users: await requireNamedUsers(ctx),
+  };
+}
+
+export async function listUsers(ctx: Ctx) {
+  const rows = await all<UserRow>(ctx.db.prepare("SELECT id, name, email, role, active, created_at, deactivated_at FROM users WHERE org_id=? ORDER BY lower(name)").bind(ctx.orgId));
+  return { users: rows.map(userOut), require_named_users: await requireNamedUsers(ctx) };
+}
+
+export async function createUser(ctx: Ctx, a: Args) {
+  const name = reqStr(a, "name");
+  const role = optStr(a, "role") ?? "member";
+  if (role !== "admin" && role !== "member") throw new HttpError(400, `"role" must be admin or member`);
+  if (name.toLowerCase() === "workspace") throw new HttpError(400, `"workspace" is reserved for the shared key: choose another name`);
+  if (await first(ctx.db.prepare("SELECT 1 FROM users WHERE org_id=? AND lower(name)=lower(?)").bind(ctx.orgId, name)))
+    throw new HttpError(409, `There is already a user called "${name}"`);
+  const id = uid();
+  const key = randomKey();
+  await runBatch(
+    ctx,
+    [
+      ctx.db.prepare("INSERT INTO users (id, org_id, name, email, role) VALUES (?,?,?,?,?)").bind(id, ctx.orgId, name, optStr(a, "email") ?? null, role),
+      ctx.db.prepare("INSERT INTO api_keys (id, org_id, key_hash, label, user_id) VALUES (?,?,?,?,?)").bind(uid(), ctx.orgId, await sha256Hex(key), `user: ${name}`, id),
+      auditStatement(ctx, "create", "user", id, { name, role }),
+    ],
+    `There is already a user called "${name}"`,
+  );
+  return { ...userOut(await resolveUser(ctx, id)), api_key: key, note: KEY_NOTE };
+}
+
+/** Replace a user's key (lost or leaked). The old key and every connected-app sign-in of that user stop working at once. */
+export async function resetUserKey(ctx: Ctx, a: Args) {
+  const u = await resolveUser(ctx, reqStr(a, "user"));
+  if (!u.active) throw new HttpError(409, `${u.name} is deactivated`);
+  const key = randomKey();
+  await ctx.db.batch([
+    ctx.db.prepare("DELETE FROM api_keys WHERE user_id=? AND org_id=?").bind(u.id, ctx.orgId),
+    ctx.db.prepare("DELETE FROM oauth_tokens WHERE user_id=? AND org_id=?").bind(u.id, ctx.orgId),
+    ctx.db.prepare("DELETE FROM oauth_codes WHERE user_id=? AND org_id=?").bind(u.id, ctx.orgId),
+    ctx.db.prepare("INSERT INTO api_keys (id, org_id, key_hash, label, user_id) VALUES (?,?,?,?,?)").bind(uid(), ctx.orgId, await sha256Hex(key), `user: ${u.name}`, u.id),
+    auditStatement(ctx, "reset_key", "user", u.id, { name: u.name }),
+  ]);
+  return { ...userOut(u), api_key: key, note: KEY_NOTE };
+}
+
+/** Switch a user off: their key and sign-ins stop working. Their name stays on everything they did. */
+export async function deactivateUser(ctx: Ctx, a: Args) {
+  const u = await resolveUser(ctx, reqStr(a, "user"));
+  if (!u.active) throw new HttpError(409, `${u.name} is already deactivated`);
+  if (u.role === "admin" && (await requireNamedUsers(ctx))) {
+    const others = await first<{ n: number }>(ctx.db.prepare("SELECT COUNT(*) AS n FROM users WHERE org_id=? AND active=1 AND role='admin' AND id<>?").bind(ctx.orgId, u.id));
+    if (!others?.n) throw new HttpError(409, `${u.name} is the last admin and this workspace requires named users: nobody could manage it afterwards. Create or promote another admin first.`);
+  }
+  await ctx.db.batch([
+    ctx.db.prepare("UPDATE users SET active=0, deactivated_at=datetime('now') WHERE id=? AND org_id=?").bind(u.id, ctx.orgId),
+    ctx.db.prepare("DELETE FROM api_keys WHERE user_id=? AND org_id=?").bind(u.id, ctx.orgId),
+    ctx.db.prepare("DELETE FROM oauth_tokens WHERE user_id=? AND org_id=?").bind(u.id, ctx.orgId),
+    ctx.db.prepare("DELETE FROM oauth_codes WHERE user_id=? AND org_id=?").bind(u.id, ctx.orgId),
+    auditStatement(ctx, "deactivate", "user", u.id, { name: u.name }),
+  ]);
+  return userOut(await resolveUser(ctx, u.id));
+}
+
+// ===========================================================================
+// Period close and lock (P0-8)
+// ===========================================================================
+
+function parsePeriod(a: Args): string {
+  const p = reqStr(a, "period");
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(p)) throw new HttpError(400, `"period" must be a month like 2026-10`);
+  return p;
+}
+
+interface PeriodRow { period: string; status: string; closed_at: string | null; closed_by_name: string | null; reopened_at: string | null; reopened_by_name: string | null; reopen_reason: string | null }
+const periodOut = (p: PeriodRow) => ({
+  period: p.period,
+  status: p.status,
+  ...(p.closed_at ? { closed_at: p.closed_at, closed_by: p.closed_by_name } : {}),
+  ...(p.reopened_at ? { reopened_at: p.reopened_at, reopened_by: p.reopened_by_name, reopen_reason: p.reopen_reason } : {}),
+});
+
+async function periodRow(ctx: Ctx, period: string) {
+  return first<PeriodRow>(
+    ctx.db.prepare("SELECT period, status, closed_at, closed_by_name, reopened_at, reopened_by_name, reopen_reason FROM periods WHERE org_id=? AND period=?").bind(ctx.orgId, period),
+  );
+}
+
+/** Close a finished month: from then on nothing can be posted dated inside it. */
+export async function closePeriod(ctx: Ctx, a: Args) {
+  const period = parsePeriod(a);
+  if (period >= today().slice(0, 7)) throw new HttpError(409, `${period} has not ended yet, so it cannot be closed. Only months before ${today().slice(0, 7)} can be closed.`);
+  const existing = await periodRow(ctx, period);
+  if (existing?.status === "closed") throw new HttpError(409, `${period} is already closed`);
+  await runBatch(
+    ctx,
+    [
+      ctx.db
+        .prepare(
+          `INSERT INTO periods (org_id, period, status, closed_at, closed_by_name) VALUES (?,?,'closed',datetime('now'),?)
+           ON CONFLICT(org_id, period) DO UPDATE SET status='closed', closed_at=datetime('now'), closed_by_name=excluded.closed_by_name WHERE periods.status='open'`,
+        )
+        .bind(ctx.orgId, period, ctx.user?.name ?? "workspace"),
+      auditStatement(ctx, "close", "period", period, { period }),
+    ],
+    `${period} is already closed`,
+  );
+  return periodOut((await periodRow(ctx, period))!);
+}
+
+/** Reopen a closed month. The reason is required, stored on the period and written to the audit log. */
+export async function reopenPeriod(ctx: Ctx, a: Args) {
+  const period = parsePeriod(a);
+  const reason = reqStr(a, "reason");
+  const existing = await periodRow(ctx, period);
+  if (!existing || existing.status !== "closed") throw new HttpError(409, `${period} is not closed`);
+  await runBatch(
+    ctx,
+    [
+      ctx.db
+        .prepare("UPDATE periods SET status='open', reopened_at=datetime('now'), reopened_by_name=?, reopen_reason=? WHERE org_id=? AND period=? AND status='closed'")
+        .bind(ctx.user?.name ?? "workspace", reason, ctx.orgId, period),
+      auditStatement(ctx, "reopen", "period", period, { period, reason }),
+    ],
+    `${period} could not be reopened`,
+  );
+  return periodOut((await periodRow(ctx, period))!);
+}
+
+export async function listPeriods(ctx: Ctx) {
+  const rows = await all<PeriodRow>(
+    ctx.db.prepare("SELECT period, status, closed_at, closed_by_name, reopened_at, reopened_by_name, reopen_reason FROM periods WHERE org_id=? ORDER BY period DESC").bind(ctx.orgId),
+  );
+  return { periods: rows.map(periodOut), note: "Months not listed here are open." };
+}
+
+// ===========================================================================
+// Balance sheet (P0-9)
+// ===========================================================================
+
+export async function balanceSheet(ctx: Ctx, a: Args) {
+  const asOf = optDate(a, "as_of") ?? today();
+  const rows = await accountBalances(ctx, undefined, asOf);
+  const section = (type: string, sign: 1 | -1) =>
+    rows.filter((r) => r.type === type).map((r) => ({ code: r.code, account: `${r.code} ${r.name}`, cents: sign * (r.debit - r.credit) }));
+  const assets = section("asset", 1);
+  const liabilities = section("liability", -1);
+  const equityAccounts = section("equity", -1);
+  // profit not yet moved into equity: everything earned less everything spent up to the date
+  const earnings = rows.filter((r) => r.type === "revenue").reduce((s, r) => s + r.credit - r.debit, 0) - rows.filter((r) => r.type === "expense").reduce((s, r) => s + r.debit - r.credit, 0);
+  const sum = (x: { cents: number }[]) => x.reduce((s, r) => s + r.cents, 0);
+  const totalAssets = sum(assets);
+  const totalLiabilities = sum(liabilities);
+  const totalEquity = sum(equityAccounts) + earnings;
+  const tbDebit = rows.reduce((s, r) => s + Math.max(r.debit - r.credit, 0), 0);
+  const tbCredit = rows.reduce((s, r) => s + Math.max(r.credit - r.debit, 0), 0);
+  const out = (x: { account: string; cents: number }[]) => x.map((r) => ({ account: r.account, amount: m(r.cents) }));
+  return {
+    as_of: asOf,
+    assets: out(assets),
+    total_assets: m(totalAssets),
+    liabilities: out(liabilities),
+    total_liabilities: m(totalLiabilities),
+    equity: [...out(equityAccounts), { account: "Current earnings (revenue less expenses to date)", amount: m(earnings) }],
+    total_equity: m(totalEquity),
+    total_liabilities_and_equity: m(totalLiabilities + totalEquity),
+    // assets = liabilities + equity, and the same figures reconcile to the trial balance
+    balanced: totalAssets === totalLiabilities + totalEquity,
+    ties_to_trial_balance: tbDebit === tbCredit && totalAssets === totalLiabilities + totalEquity,
+    trial_balance: { total_debit: m(tbDebit), total_credit: m(tbCredit) },
+  };
+}
+
+// ===========================================================================
+// Stock adjustments (P0-11)
+// ===========================================================================
+
+/**
+ * Correct the stock count (damage, loss, found stock, a miscount). Posts to Inventory Adjustments (6100) and Inventory
+ * at the product's current average cost, and needs a reason. A write-off is a loss; found stock is a gain.
+ */
+export async function adjustStock(ctx: Ctx, a: Args) {
+  const p = await resolveProduct(ctx, reqStr(a, "sku"));
+  const q = a["qty_change"];
+  if (typeof q !== "number" || !Number.isInteger(q) || q === 0) throw new HttpError(400, `"qty_change" must be a whole number other than 0: negative to remove stock (damage, loss), positive to add found stock`);
+  const reason = reqStr(a, "reason");
+  const date = optDate(a, "date") ?? today();
+  await requireOpenPeriod(ctx, date);
+  if (p.stock_qty + q < 0) throw new HttpError(409, `Cannot remove ${-q} of ${p.sku}: only ${p.stock_qty} on hand`);
+  const reserved =
+    (
+      await first<{ r: number | null }>(
+        ctx.db
+          .prepare(`SELECT SUM(oi.qty) AS r FROM order_items oi JOIN orders o ON o.id=oi.order_id WHERE o.org_id=? AND o.status='confirmed' AND oi.product_id=?`)
+          .bind(ctx.orgId, p.id),
+      )
+    )?.r ?? 0;
+  const warnings: string[] = [];
+  if (p.stock_qty + q < reserved)
+    warnings.push(`${p.sku} now has ${p.stock_qty + q} on hand but ${reserved} reserved by confirmed orders, so some of those orders cannot be fulfilled until stock is received.`);
+
+  const value = Math.abs(q) * p.unit_cost;
+  const entryId = uid();
+  const loss = q < 0;
+  await runBatch(
+    ctx,
+    [
+      // tripwire: if the average cost changed since we read it, the value would be wrong, so roll everything back
+      ctx.db.prepare("INSERT INTO stale_guard (unchanged) SELECT CASE WHEN unit_cost=? THEN 1 ELSE 0 END FROM products WHERE id=? AND org_id=?").bind(p.unit_cost, p.id, ctx.orgId),
+      ctx.db.prepare("DELETE FROM stale_guard"),
+      // the database refuses stock below zero
+      ctx.db.prepare("UPDATE products SET stock_qty = stock_qty + ? WHERE id=? AND org_id=?").bind(q, p.id, ctx.orgId),
+      ctx.db
+        .prepare("INSERT INTO stock_movements (org_id, product_id, qty_change, reason, ref_id, note, created_by) VALUES (?,?,?,?,?,?,?)")
+        .bind(ctx.orgId, p.id, q, "adjustment", value > 0 ? entryId : null, reason, ctx.user?.id ?? null),
+      ...(value > 0
+        ? journalStatements(ctx, {
+            id: entryId,
+            date,
+            memo: `Stock adjustment: ${q > 0 ? "+" : ""}${q} x ${p.sku}: ${reason}`,
+            refType: "stock_adjustment",
+            refId: p.id,
+            lines: loss
+              ? [{ account: ACCOUNT.INVENTORY_ADJUSTMENT, debit: value }, { account: ACCOUNT.INVENTORY, credit: value }]
+              : [{ account: ACCOUNT.INVENTORY, debit: value }, { account: ACCOUNT.INVENTORY_ADJUSTMENT, credit: value }],
+          })
+        : []),
+      auditStatement(ctx, "adjust", "product", p.id, { sku: p.sku, qty_change: q, reason, value: m(value), date }),
+    ],
+    `Could not adjust stock: ${p.sku} changed while this was being recorded (its cost or quantity), or the result would be below zero. Reload and try again.`,
+  );
+  return {
+    ...productOut(await resolveProduct(ctx, p.sku)),
+    adjustment: { qty_change: q, reason, date, value: m(value), kind: loss ? "loss" : "gain", journal_entry_id: value > 0 ? entryId : null },
+    ...(value === 0 ? { note: "The product's cost is 0, so the quantity changed but there was nothing to post to the ledger." } : {}),
+    ...(warnings.length ? { warnings } : {}),
   };
 }

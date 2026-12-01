@@ -1,5 +1,5 @@
 import { HttpError, type Ctx } from "./util";
-import { toolIndex, tools } from "./tools";
+import { executeTool, toolIndex, tools } from "./tools";
 
 const SUPPORTED_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -10,6 +10,8 @@ const INSTRUCTIONS = [
   "Sales flow: add_product, receive_stock, create_client, update_client_document until approved, create_order, fulfill_order (creates the invoice), record_payment.",
   "Every money movement posts a balanced journal entry automatically; use get_trial_balance, get_profit_and_loss, get_ar_aging and get_journal to inspect the books.",
   "Posted entries are never edited: correct a fulfilled or paid invoice with issue_credit_note (say whether goods came back), and any other entry with reverse_journal_entry. Edits to products and clients are logged (get_audit_log).",
+  "Every record notes who created it (whoami shows who you are signed in as; get_audit_log filters by user, date and document). Closed months (list_periods) reject postings dated inside them; close_period and reopen_period are admin actions and reopening needs a reason.",
+  "Use adjust_stock for damaged, lost or found stock (a reason is required), get_balance_sheet for assets, liabilities and equity, and the limit/offset/from/to filters on list tools to page through long lists.",
   "Cash payments follow the workspace cash policy (get_settings): they may return warnings or be refused if cash would go negative; always tell the user about warnings from get_dashboard.",
 ].join(" ");
 
@@ -51,7 +53,7 @@ async function handle(ctx: Ctx, req: RpcRequest): Promise<unknown | null> {
       if (!tool) return rpcError(id, -32602, `Unknown tool: ${name}`);
       const args = (req.params?.arguments ?? {}) as Record<string, unknown>;
       try {
-        const out = await tool.run(ctx, args);
+        const out = await executeTool(ctx, tool, args);
         return rpcResult(id, { content: [{ type: "text", text: JSON.stringify(out, null, 2) }], structuredContent: out, isError: false });
       } catch (e) {
         // Business and validation errors go back to the model as tool errors so it can correct itself.

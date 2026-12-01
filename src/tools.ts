@@ -1,5 +1,5 @@
 import * as svc from "./services";
-import type { Args, Ctx } from "./util";
+import { HttpError, type Args, type Ctx } from "./util";
 
 export interface Tool {
   name: string;
@@ -10,6 +10,8 @@ export interface Tool {
   readOnly: boolean;
   /** true = cancels or reverses something that cannot simply be re-created (MCP destructiveHint) */
   destructive?: boolean;
+  /** true = only workspace admins (or the shared workspace key) may run it */
+  adminOnly?: boolean;
   run: (ctx: Ctx, args: Args) => Promise<unknown>;
 }
 
@@ -23,6 +25,14 @@ const str = (description: string, extra: Record<string, unknown> = {}) => ({ typ
 const num = (description: string) => ({ type: "number", description });
 const int = (description: string) => ({ type: "integer", description });
 const date = (description: string) => str(description + " (YYYY-MM-DD)", { format: "date" });
+
+/** Paging and date filters shared by the list tools. */
+const paging = (dateMeans: string) => ({
+  from: date(`Only ${dateMeans} on or after this date`),
+  to: date(`Only ${dateMeans} on or before this date`),
+  limit: int("Page size, default 50, max 200"),
+  offset: int("How many results to skip (for the next page, add the previous limit). Results say has_more when there is another page"),
+});
 
 export const tools: Tool[] = [
   // ---- overview ----------------------------------------------------------
@@ -51,7 +61,7 @@ export const tools: Tool[] = [
     title: "List clients",
     description:
       "List clients with their onboarding status, how many days each unapproved client has been waiting, which documents are blocking approval (and whether the client or a reviewer is the one to act), and any credit held for the client.",
-    inputSchema: obj({ status: str("Filter by status", { enum: ["documents_pending", "under_review", "approved"] }) }),
+    inputSchema: obj({ status: str("Filter by status", { enum: ["documents_pending", "under_review", "approved"] }), ...paging("clients added") }),
     readOnly: true,
     run: svc.listClients,
   },
@@ -183,8 +193,8 @@ export const tools: Tool[] = [
   {
     name: "list_orders",
     title: "List orders",
-    description: "Recent orders with lines and totals.",
-    inputSchema: obj({ status: str("Filter by status", { enum: ["confirmed", "fulfilled", "cancelled"] }) }),
+    description: "Orders with lines and totals, newest first, in pages. Filter by status, client and the date the order was placed.",
+    inputSchema: obj({ status: str("Filter by status", { enum: ["confirmed", "fulfilled", "cancelled"] }), client: str("Client id or exact name"), ...paging("orders placed") }),
     readOnly: true,
     run: svc.listOrders,
   },
@@ -249,6 +259,7 @@ export const tools: Tool[] = [
       status: str("Filter by status (credited = settled entirely by credit notes)", { enum: ["open", "partial", "paid", "credited", "void"] }),
       client: str("Client id or exact name"),
       overdue_only: { type: "boolean", description: "Only unpaid invoices past their due date" },
+      ...paging("invoices issued"),
     }),
     readOnly: true,
     run: svc.listInvoices,
@@ -366,8 +377,8 @@ export const tools: Tool[] = [
     name: "get_journal",
     title: "Journal entries",
     description:
-      "Most recent double-entry journal entries with their ids, debit and credit lines, for audit. A reversed entry shows reversed_by, and a reversing entry shows what it reverses and why.",
-    inputSchema: obj({ limit: int("How many entries, default 20, max 100") }),
+      "Posted double-entry journal entries, newest first, in pages, with their ids, who created them, and debit and credit lines, for audit. A reversed entry shows reversed_by, and a reversing entry shows what it reverses and why. Filter by the entry's date.",
+    inputSchema: obj({ ...paging("entries dated") }),
     readOnly: true,
     run: svc.getJournal,
   },
@@ -388,11 +399,13 @@ export const tools: Tool[] = [
     name: "get_audit_log",
     title: "Audit log",
     description:
-      "The append-only record of edits and corrections (product and client edits, setting changes, reversals, credit notes), newest first, with what changed. Filter by entity type (product, client, settings, journal_entry, credit_note) or entity id.",
+      "Who did what, when, newest first and in pages: every order, invoice, payment, stock movement, credit note and posted journal entry with the person who created it, plus edits and corrections (product and client edits, setting changes, reversals, stock adjustments, period close and reopen, user changes). Nothing in it can be edited or deleted. Filter by user, by date range, or by document (an id, or an invoice or credit note number: shows the document and everything that belongs to it).",
     inputSchema: obj({
-      entity_type: str("Filter by what was changed", { enum: ["product", "client", "settings", "journal_entry", "credit_note"] }),
-      entity_id: str("Filter to one product, client, entry or credit note id"),
-      limit: int("How many entries, default 50, max 200"),
+      user: str("A user's name or id, or \"workspace\" for actions done with the shared workspace key"),
+      document: str("An id, or an invoice / credit note number such as INV-00001"),
+      entity_type: str("Filter by what the record is", { enum: ["order", "invoice", "payment", "stock_movement", "credit_note", "journal_entry", "product", "client", "settings", "period", "user"] }),
+      entity_id: str("Filter to one record id"),
+      ...paging("events"),
     }),
     readOnly: true,
     run: svc.getAuditLog,
@@ -400,7 +413,7 @@ export const tools: Tool[] = [
   {
     name: "get_settings",
     title: "Workspace settings",
-    description: "The workspace settings. Currently the cash policy: block (refuse cash payments that would take cash below zero), warn (allow them but return a warning) or allow.",
+    description: "The workspace settings: the cash policy (block: refuse cash payments that would take cash below zero, warn: allow them but return a warning, or allow) and whether named users are required.",
     inputSchema: obj({}),
     readOnly: true,
     run: (c) => svc.getSettings(c),
@@ -408,13 +421,120 @@ export const tools: Tool[] = [
   {
     name: "update_settings",
     title: "Change workspace settings",
-    description: "Change the cash policy: block, warn (the default) or allow. The change is written to the audit log.",
-    inputSchema: obj({ cash_policy: str("What to do with a cash payment that would take cash below zero", { enum: ["block", "warn", "allow"] }) }, ["cash_policy"]),
+    description:
+      "Change the cash policy (block, warn which is the default, or allow) and/or require named users (when on, the shared workspace key can no longer post or change anything; needs at least one admin user first). Admin only. Changes are written to the audit log.",
+    inputSchema: obj({
+      cash_policy: str("What to do with a cash payment that would take cash below zero", { enum: ["block", "warn", "allow"] }),
+      require_named_users: { type: "boolean", description: "Refuse writes made with the shared workspace key" },
+    }),
     readOnly: false,
+    adminOnly: true,
     run: svc.updateSettings,
   },
 
+  // ---- people ------------------------------------------------------------
+  {
+    name: "whoami",
+    title: "Who am I",
+    description: "The workspace and the named user this connection is signed in as (or the shared workspace key), with their role.",
+    inputSchema: obj({}),
+    readOnly: true,
+    run: (c) => svc.whoami(c),
+  },
+  {
+    name: "list_users",
+    title: "List users",
+    description: "The named users of this workspace with their role and whether they are active. Admin only.",
+    inputSchema: obj({}),
+    readOnly: true,
+    adminOnly: true,
+    run: (c) => svc.listUsers(c),
+  },
+  {
+    name: "create_user",
+    title: "Create user",
+    description:
+      "Add a named user with their own sign-in key (shown once). Everything they do is recorded under their name. Role admin can manage users, settings and period closing; member does everyday work. Admin only.",
+    inputSchema: obj({ name: str("The person's name, unique in the workspace"), email: str("Their email"), role: str("admin or member (default member)", { enum: ["admin", "member"] }) }, ["name"]),
+    readOnly: false,
+    adminOnly: true,
+    run: svc.createUser,
+  },
+  {
+    name: "reset_user_key",
+    title: "Reset user key",
+    description: "Issue a new sign-in key for a user (lost or leaked key). Their old key and every connected app signed in as them stop working immediately. Admin only.",
+    inputSchema: obj({ user: str("The user's name or id") }, ["user"]),
+    readOnly: false,
+    destructive: true,
+    adminOnly: true,
+    run: svc.resetUserKey,
+  },
+  {
+    name: "deactivate_user",
+    title: "Deactivate user",
+    description: "Switch a user off: their key and connected-app sign-ins stop working. Their name stays on everything they did, and users are never deleted. Admin only.",
+    inputSchema: obj({ user: str("The user's name or id") }, ["user"]),
+    readOnly: false,
+    destructive: true,
+    adminOnly: true,
+    run: svc.deactivateUser,
+  },
+
+  // ---- period close ------------------------------------------------------
+  {
+    name: "list_periods",
+    title: "List closed periods",
+    description: "Months that have been closed (or reopened) with who did it and, for reopened ones, the reason. Months not listed are open.",
+    inputSchema: obj({}),
+    readOnly: true,
+    run: (c) => svc.listPeriods(c),
+  },
+  {
+    name: "close_period",
+    title: "Close period",
+    description:
+      "Close a finished month (YYYY-MM): from then on nothing dated inside it can be posted (invoices, payments, expenses, stock receipts and adjustments, credit notes, reversals), and the database refuses it too. Only months before the current one can be closed. Admin only.",
+    inputSchema: obj({ period: str("The month to close, like 2026-10") }, ["period"]),
+    readOnly: false,
+    adminOnly: true,
+    run: svc.closePeriod,
+  },
+  {
+    name: "reopen_period",
+    title: "Reopen period",
+    description: "Reopen a closed month so entries can be posted into it again. A reason is required; the reopening is recorded on the period and in the audit log. Admin only.",
+    inputSchema: obj({ period: str("The month to reopen, like 2026-10"), reason: str("Why it is being reopened") }, ["period", "reason"]),
+    readOnly: false,
+    destructive: true,
+    adminOnly: true,
+    run: svc.reopenPeriod,
+  },
+
+  // ---- stock correction --------------------------------------------------
+  {
+    name: "adjust_stock",
+    title: "Adjust stock",
+    description:
+      "Correct the on-hand quantity of a product (damage, loss, found stock, miscount) with a required reason. Valued at the product's current average cost and posted to Inventory Adjustments (expense) and Inventory. A negative qty_change is a loss; positive is found stock. It appears in the audit log.",
+    inputSchema: obj(
+      { sku: str("Product SKU"), qty_change: int("Units to add (positive) or remove (negative), not 0"), reason: str("Why, e.g. \"water damage\" or \"stock count\""), date: date("Date of the adjustment, defaults to today") },
+      ["sku", "qty_change", "reason"],
+    ),
+    readOnly: false,
+    run: svc.adjustStock,
+  },
+
   // ---- reports -----------------------------------------------------------
+  {
+    name: "get_balance_sheet",
+    title: "Balance sheet",
+    description:
+      "Assets, liabilities and equity as of any date (default today), including current earnings not yet moved into equity. Shows that assets equal liabilities plus equity and that it ties to the trial balance.",
+    inputSchema: obj({ as_of: date("Report date, defaults to today") }),
+    readOnly: true,
+    run: svc.balanceSheet,
+  },
   {
     name: "get_trial_balance",
     title: "Trial balance",
@@ -442,3 +562,14 @@ export const tools: Tool[] = [
 ];
 
 export const toolIndex = new Map(tools.map((t) => [t.name, t]));
+
+/**
+ * Run a tool for a caller. This is the one door for REST and MCP: it enforces admin-only tools and the
+ * "named users only" setting, so neither entry point can forget to.
+ */
+export async function executeTool(ctx: Ctx, tool: Tool, args: Args): Promise<unknown> {
+  if (tool.adminOnly && ctx.user && ctx.user.role !== "admin")
+    throw new HttpError(403, `${tool.title} is for workspace admins. You are signed in as ${ctx.user.name} (member).`);
+  if (!ctx.user && !tool.readOnly && !tool.adminOnly) await svc.guardSharedKey(ctx);
+  return tool.run(ctx, args);
+}

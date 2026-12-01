@@ -153,9 +153,11 @@ t = await tool(KEY, "record_payment", { invoice: "INV-00001", amount: 1 });
 check("paying a paid invoice rejected", t.isError, t.text);
 
 // ------------------------------------------------------------------ services invoice, aging, void, expenses
-let s = await ok(KEY, "create_invoice", { client: "Acme Industrial", items: [{ description: "Consulting", qty: 1, unit_price: 1000 }], issue_date: "2026-09-01", terms_days: 30 });
+// dates are relative to today so the aging buckets do not drift as the calendar moves
+const daysAgo = (n) => new Date(Date.now() - n * 86_400_000).toISOString().slice(0, 10);
+let s = await ok(KEY, "create_invoice", { client: "Acme Industrial", items: [{ description: "Consulting", qty: 1, unit_price: 1000 }], issue_date: daysAgo(75), terms_days: 30 });
 eq("second invoice number", s.number, "INV-00002");
-eq("due date from terms", s.due_date, "2026-10-01");
+eq("due date from terms", s.due_date, daysAgo(45));
 check("flagged overdue", s.overdue === true && s.days_overdue > 30, JSON.stringify(s));
 let aging = await ok(KEY, "get_ar_aging");
 eq("aging total", aging.totals.total, 1000);
@@ -540,7 +542,7 @@ eq("new key sees the same data", (await ok(KEY, "get_dashboard")).cash, beforeCa
   const buyEntry = await entryByMemo(/Stock received/, "purchase");
   x = await tool(S, "reverse_journal_entry", { entry_id: buyEntry.entry_id, reason: "wrong" });
   check("P0-4 a stock receipt's entry is refused", x.isError && /cannot be reversed on its own/.test(x.text), x.text);
-  const revAudit = (await ok(S, "get_audit_log", { entity_type: "journal_entry", entity_id: orig.entry_id })).entries;
+  const revAudit = (await ok(S, "get_audit_log", { entity_type: "journal_entry", entity_id: orig.entry_id })).entries.filter((e) => e.action === "reverse");
   check("P0-4 the reversal is in the audit log with its reason", revAudit.length === 1 && revAudit[0].detail.reason === "Entered twice" && revAudit[0].action === "reverse", JSON.stringify(revAudit));
   await balanced("P0-4");
   // reversing money that came in takes it out again, so the cash policy applies
@@ -667,6 +669,289 @@ eq("new key sees the same data", (await ok(KEY, "get_dashboard")).cash, beforeCa
   check("P0-6 and the dashboard drops it", !(await dashS()).onboarding_attention.some((c) => c.client === "Slow Co"));
   x = await tool(S, "create_order", { client: "Beta Co", items: [{ sku: "C1", qty: 1 }] });
   check("onboarding gate still holds for a client with documents outstanding", x.isError && /approved/i.test(x.text), x.text);
+}
+
+// ------------------------------------------------------------------ Sprint 2: control and reporting
+// Own workspace again ("Sprint Two Co"), so the exact-figure checks above stay untouched.
+{
+  r = await http("POST", "/admin/orgs", { key: ADMIN, body: { name: "Sprint Two Co" } });
+  const W = r.json.api_key; // the shared workspace key
+  const today2 = new Date().toISOString().slice(0, 10);
+  const daysAgo2 = (n) => new Date(Date.now() - n * 86_400_000).toISOString().slice(0, 10);
+  const monthsAgo = (n) => { const d = new Date(); d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() - n); return d.toISOString().slice(0, 7); };
+  const P = monthsAgo(2); // the month we will close
+  const inP = `${P}-10`;
+  const tb = (k) => ok(k, "get_trial_balance");
+  const net2 = async (k, code) => {
+    const l = (await tb(k)).lines.find((x) => x.account.startsWith(code + " "));
+    return Math.round((l.debit - l.credit) * 100) / 100;
+  };
+  const balanced2 = async (k, label) => check(`${label}: trial balance still balances`, (await tb(k)).balanced === true);
+  const approveClient = async (k, name) => {
+    await ok(k, "create_client", { name });
+    for (const dt of ["business_registration", "tax_id", "authorized_signatory"]) await ok(k, "update_client_document", { client: name, doc_type: dt, status: "approved" });
+  };
+  let x, d;
+
+  // ---- tool annotations for the new tools
+  const list2 = (await rpc(W, "tools/list", {})).json.result.tools;
+  const an = Object.fromEntries(list2.map((t) => [t.name, t.annotations]));
+  const newTools = ["whoami", "list_users", "create_user", "reset_user_key", "deactivate_user", "list_periods", "close_period", "reopen_period", "adjust_stock", "get_balance_sheet"];
+  check("P0-7..11 every new tool exists with a title and read-only / destructive hints", newTools.every((n) => list2.find((t) => t.name === n)?.title && typeof an[n]?.readOnlyHint === "boolean" && typeof an[n]?.destructiveHint === "boolean"), JSON.stringify(newTools.filter((n) => !an[n])));
+  check("P0-7 whoami, list_users, list_periods and get_balance_sheet are read-only", ["whoami", "list_users", "list_periods", "get_balance_sheet"].every((n) => an[n].readOnlyHint === true));
+  check("P0-7/8 reset_user_key, deactivate_user and reopen_period are destructive; adjust_stock, create_user, close_period are not", ["reset_user_key", "deactivate_user", "reopen_period"].every((n) => an[n].destructiveHint === true) && ["adjust_stock", "create_user", "close_period"].every((n) => an[n].destructiveHint === false));
+
+  // ---- P0-7 named users and attribution
+  x = await ok(W, "whoami");
+  check("P0-7 the shared key says so", /workspace/.test(x.signed_in_as) && x.user_id === null && x.role === "admin", JSON.stringify(x));
+  const alice = await ok(W, "create_user", { name: "Alice", role: "admin", email: "alice@example.com" });
+  const bob = await ok(W, "create_user", { name: "Bob" });
+  const cy = await ok(W, "create_user", { name: "Cy" });
+  const A = alice.api_key, B = bob.api_key, C = cy.api_key;
+  check("P0-7 a new user gets their own key, shown once", A.startsWith("lgk_") && B.startsWith("lgk_") && A !== B && alice.role === "admin" && bob.role === "member");
+  check("P0-7 list_users never shows keys", !JSON.stringify(await ok(W, "list_users")).includes("lgk_"));
+  x = await tool(W, "create_user", { name: "alice" });
+  check("P0-7 user names are unique, ignoring case", x.isError && /already/.test(x.text), x.text);
+  x = await tool(W, "create_user", { name: "Workspace" });
+  check("P0-7 'workspace' is reserved", x.isError, x.text);
+  x = await tool(W, "create_user", { name: "Zed", role: "boss" });
+  check("P0-7 bad role rejected", x.isError);
+  eq("P0-7 whoami as Bob", (await ok(B, "whoami")).signed_in_as, "Bob");
+  r = await http("POST", "/api/tools/whoami", { key: B, body: {} });
+  eq("P0-7 REST calls carry the user too", r.json?.signed_in_as, "Bob");
+  x = await tool(B, "create_user", { name: "Mallory" });
+  check("P0-7 a member cannot manage users", x.isError && /admin/.test(x.text), x.text);
+  x = await tool(B, "update_settings", { cash_policy: "allow" });
+  check("P0-7 a member cannot change settings", x.isError && /admin/.test(x.text), x.text);
+  x = await tool(A, "create_user", { name: "Dee" });
+  check("P0-7 an admin user can manage users", !x.isError, x.text);
+
+  // everyday work by different people
+  await ok(A, "add_product", { sku: "P1", name: "Pump", unit_price: 20, reorder_level: 2 });
+  await ok(A, "receive_stock", { sku: "P1", qty: 20, unit_cost: 6, on_credit: true, date: inP });
+  await ok(A, "record_expense", { amount: 50, description: "Old rent", paid_from: "payable", date: inP });
+  await approveClient(B, "Beta Ltd");
+  const ord = await ok(B, "create_order", { client: "Beta Ltd", items: [{ sku: "P1", qty: 3 }] });
+  const ful = await ok(B, "fulfill_order", { order_id: ord.order_id ?? ord.id });
+  const INVN = ful.invoice.number;
+  await ok(B, "record_payment", { invoice: INVN, amount: 20 });
+  await ok(W, "record_owner_investment", { amount: 1000, memo: "Opening cash" });
+  const j = (await ok(W, "get_journal", { limit: 100 })).entries;
+  eq("P0-7 journal entries name who posted them", [j.find((e) => /Stock received/.test(e.memo)).created_by, j.find((e) => e.type === "payment").created_by, j.find((e) => e.type === "capital").created_by], ["Alice", "Bob", "workspace"]);
+
+  let au = await ok(W, "get_audit_log", { user: "Bob", limit: 200 });
+  check("P0-7 filtering by user returns only that user's actions", au.entries.length >= 6 && au.entries.every((e) => e.user === "Bob"), JSON.stringify(au.entries.map((e) => e.user)));
+  const bobTypes = new Set(au.entries.map((e) => e.entity_type));
+  check("P0-7 orders, invoices, payments, stock movements and journal entries are all attributed", ["order", "invoice", "payment", "stock_movement", "journal_entry"].every((t) => bobTypes.has(t)), [...bobTypes].join(","));
+  au = await ok(W, "get_audit_log", { user: "workspace", limit: 200 });
+  check("P0-7 'workspace' filters the shared key's actions", au.entries.length >= 1 && au.entries.every((e) => e.user === "workspace") && au.entries.some((e) => e.detail?.memo === "Opening cash"), JSON.stringify(au.entries.map((e) => e.user)));
+  x = await tool(W, "get_audit_log", { user: "Nobody" });
+  check("P0-7 unknown user is an error", x.isError && /not found/.test(x.text));
+  au = await ok(W, "get_audit_log", { from: daysAgo2(-1) });
+  eq("P0-7 date filter: nothing from tomorrow on", [au.entries.length, au.total], [0, 0]);
+  au = await ok(W, "get_audit_log", { from: today2, to: today2 });
+  check("P0-7 date filter: everything today", au.total >= 10, String(au.total));
+  au = await ok(W, "get_audit_log", { document: INVN, limit: 200 });
+  const docTypes = new Set(au.entries.map((e) => e.entity_type));
+  check("P0-7 document filter: the invoice, its payment and its journal entries", ["invoice", "payment", "journal_entry"].every((t) => docTypes.has(t)) && au.entries.every((e) => e.user === "Bob"), [...docTypes].join(","));
+  au = await ok(W, "get_audit_log", { limit: 2 });
+  check("P0-7 the audit log is paged", au.entries.length === 2 && au.has_more === true && au.limit === 2);
+  const newest = (await ok(W, "get_audit_log", { limit: 200 })).entries;
+  check("P0-7 newest first", newest.every((e, i) => i === 0 || newest[i - 1].at >= e.at));
+
+  // connected apps sign in as the user, not the workspace
+  {
+    const pk = pkce();
+    const res = await approve(pk, B);
+    const code = new URL(res.headers.get("location")).searchParams.get("code");
+    const tk = await tok({ grant_type: "authorization_code", code, redirect_uri: CB, code_verifier: pk.verifier });
+    eq("P0-7 OAuth sign-in with a user key acts as that user", (await ok(tk.json.access_token, "whoami")).signed_in_as, "Bob");
+    const rf = await tok({ grant_type: "refresh_token", refresh_token: tk.json.refresh_token });
+    eq("P0-7 and so does the refreshed token", (await ok(rf.json.access_token, "whoami")).signed_in_as, "Bob");
+    await ok(rf.json.access_token, "record_owner_investment", { amount: 1, memo: "Via Claude" });
+    check("P0-7 work done through Claude is attributed to the user", (await ok(W, "get_journal", { limit: 5 })).entries.find((e) => e.memo === "Via Claude")?.created_by === "Bob");
+    // deactivation kills the key and the connected app at once
+    x = await tool(W, "deactivate_user", { user: "Bob" });
+    check("P0-7 a user can be deactivated", !x.isError && x.data.active === false, x.text);
+    eq("P0-7 their key stops working", (await http("GET", "/api/tools", { key: B })).status, 401);
+    eq("P0-7 their connected app stops working", (await http("GET", "/api/tools", { key: rf.json.access_token })).status, 401);
+    const dead = await tok({ grant_type: "refresh_token", refresh_token: rf.json.refresh_token });
+    eq("P0-7 and cannot refresh", dead.json.error, "invalid_grant");
+    check("P0-7 their name stays on what they did", (await ok(W, "get_audit_log", { user: "Bob" })).entries.length >= 6);
+    x = await tool(W, "deactivate_user", { user: "Bob" });
+    check("P0-7 deactivating twice is refused", x.isError);
+  }
+  const oldA = A;
+  const rk = await ok(W, "reset_user_key", { user: "Alice" });
+  eq("P0-7 reset: the old key stops working", (await http("GET", "/api/tools", { key: oldA })).status, 401);
+  eq("P0-7 reset: the new key works as Alice", (await ok(rk.api_key, "whoami")).signed_in_as, "Alice");
+  const A2 = rk.api_key;
+
+  // named users required
+  {
+    const o2 = (await http("POST", "/admin/orgs", { key: ADMIN, body: { name: "Sprint Two Solo" } })).json.api_key;
+    x = await tool(o2, "update_settings", { require_named_users: true });
+    check("P0-7 cannot require named users before an admin exists", x.isError && /admin/.test(x.text), x.text);
+  }
+  await ok(W, "update_settings", { require_named_users: true });
+  x = await tool(W, "record_owner_investment", { amount: 5 });
+  check("P0-7 once required, the shared key cannot post", x.isError && /named users/.test(x.text), x.text);
+  check("P0-7 ...but it can still read", !(await tool(W, "get_dashboard")).isError);
+  check("P0-7 ...and manage users and settings (so nobody is locked out)", !(await tool(W, "list_users")).isError);
+  r = await http("POST", "/api/tools/record_owner_investment", { key: W, body: { amount: 5 } });
+  eq("P0-7 the REST door enforces it too", r.status, 403);
+  check("P0-7 a named user can still post", !(await tool(A2, "record_owner_investment", { amount: 5, memo: "Top-up" })).isError);
+  x = await tool(A2, "deactivate_user", { user: "Alice" });
+  check("P0-7 the last admin cannot be deactivated while named users are required", x.isError && /last admin/.test(x.text), x.text);
+  await ok(W, "update_settings", { require_named_users: false });
+  check("P0-7 the setting change is in the audit log", (await ok(W, "get_audit_log", { entity_type: "settings" })).entries.some((e) => e.detail.require_named_users));
+
+  // ---- P0-9 balance sheet
+  let bs = await ok(A2, "get_balance_sheet");
+  check("P0-9 assets = liabilities + equity and it ties to the trial balance", bs.balanced === true && bs.ties_to_trial_balance === true && bs.total_assets === bs.total_liabilities_and_equity, JSON.stringify(bs));
+  const tbNow = await tb(A2);
+  const assetNet = tbNow.lines.filter((l) => l.type === "asset").reduce((s, l) => s + l.debit - l.credit, 0);
+  eq("P0-9 total assets equal the asset accounts of the trial balance", bs.total_assets, Math.round(assetNet * 100) / 100);
+  check("P0-9 current earnings are part of equity", bs.equity.some((e) => /Current earnings/.test(e.account)));
+  eq("P0-9 inventory on the sheet is the stock value", bs.assets.find((a) => a.account.startsWith("1200")).amount, (await ok(A2, "list_products")).products.reduce((s, p) => s + p.stock_value, 0));
+  bs = await ok(A2, "get_balance_sheet", { as_of: daysAgo2(400) });
+  eq("P0-9 as of a date before anything happened it is empty and balanced", [bs.total_assets, bs.total_liabilities, bs.total_equity, bs.balanced], [0, 0, 0, true]);
+  bs = await ok(A2, "get_balance_sheet", { as_of: `${P}-20` });
+  check("P0-9 as of an earlier date it only counts what was posted by then", bs.balanced && bs.total_assets === 120 && bs.total_liabilities === 170, JSON.stringify([bs.total_assets, bs.total_liabilities, bs.total_equity]));
+  x = await tool(A2, "get_balance_sheet", { as_of: "soon" });
+  check("P0-9 bad date rejected", x.isError);
+
+  // ---- P0-8 period close and lock
+  x = await tool(A2, "close_period", { period: today2.slice(0, 7) });
+  check("P0-8 the current month cannot be closed", x.isError && /not ended/.test(x.text), x.text);
+  x = await tool(A2, "close_period", { period: "2026-13" });
+  check("P0-8 bad month rejected", x.isError);
+  x = await tool(C, "close_period", { period: P });
+  check("P0-8 a member cannot close a period", x.isError && /admin/.test(x.text), x.text);
+  const jBefore = (await ok(A2, "get_journal", { limit: 1 })).total;
+  const closed = await ok(A2, "close_period", { period: P });
+  check("P0-8 a past month can be closed, recording who", closed.status === "closed" && closed.closed_by === "Alice", JSON.stringify(closed));
+  x = await tool(A2, "close_period", { period: P });
+  check("P0-8 closing twice is refused", x.isError && /already closed/.test(x.text), x.text);
+  const attempts = {
+    "record an expense": ["record_expense", { amount: 5, description: "x", paid_from: "payable", date: inP }],
+    "receive stock": ["receive_stock", { sku: "P1", qty: 1, unit_cost: 6, on_credit: true, date: inP }],
+    "record owner investment": ["record_owner_investment", { amount: 5, date: inP }],
+    "pay a supplier": ["pay_supplier", { amount: 1, date: inP }],
+    "issue an invoice": ["create_invoice", { client: "Beta Ltd", items: [{ description: "x", qty: 1, unit_price: 5 }], issue_date: inP }],
+    "record a payment": ["record_payment", { invoice: INVN, amount: 1, date: inP }],
+    "adjust stock": ["adjust_stock", { sku: "P1", qty_change: -1, reason: "test", date: inP }],
+    "issue a credit note": ["issue_credit_note", { invoice: INVN, reason: "x", date: inP, return_stock: false, items: [{ line: 1, qty: 1 }] }],
+  };
+  for (const [label, [name, args]] of Object.entries(attempts)) {
+    x = await tool(A2, name, args);
+    check(`P0-8 cannot ${label} dated inside a closed month`, x.isError && /closed/.test(x.text), x.text);
+  }
+  const oldEntry = (await ok(A2, "get_journal", { limit: 100 })).entries.find((e) => /Old rent/.test(e.memo));
+  x = await tool(A2, "reverse_journal_entry", { entry_id: oldEntry.entry_id, reason: "wrong", date: inP });
+  check("P0-8 cannot post a reversal dated inside a closed month", x.isError && /closed/.test(x.text), x.text);
+  eq("P0-8 refused attempts recorded nothing", (await ok(A2, "get_journal", { limit: 1 })).total, jBefore);
+  await balanced2(A2, "P0-8");
+  x = await tool(A2, "record_expense", { amount: 5, description: "Open month", paid_from: "payable", date: today2 });
+  check("P0-8 an open month is unaffected", !x.isError, x.text);
+  x = await tool(A2, "reverse_journal_entry", { entry_id: oldEntry.entry_id, reason: "Rent was for the wrong site" });
+  check("P0-8 a correction dated today (open) can reverse an entry from the closed month", !x.isError, x.text);
+  x = await tool(A2, "reopen_period", { period: P });
+  check("P0-8 reopening needs a reason", x.isError, x.text);
+  x = await tool(C, "reopen_period", { period: P, reason: "because" });
+  check("P0-8 a member cannot reopen", x.isError && /admin/.test(x.text), x.text);
+  x = await tool(A2, "reopen_period", { period: "2020-01", reason: "x" });
+  check("P0-8 reopening a month that is not closed is refused", x.isError && /not closed/.test(x.text), x.text);
+  const ro = await ok(A2, "reopen_period", { period: P, reason: "Supplier invoice arrived late" });
+  check("P0-8 reopen records who, when and why", ro.status === "open" && ro.reopened_by === "Alice" && ro.reopen_reason === "Supplier invoice arrived late", JSON.stringify(ro));
+  x = await tool(A2, "record_expense", { amount: 7, description: "Late supplier invoice", paid_from: "payable", date: inP });
+  check("P0-8 posting into the reopened month works again", !x.isError, x.text);
+  await ok(A2, "close_period", { period: P });
+  const pa = (await ok(A2, "get_audit_log", { entity_type: "period" })).entries;
+  check("P0-8 close, reopen and close again are all in the audit log, reopen with its reason", pa.map((e) => e.action).join(",") === "close,reopen,close" || (pa.length === 3 && pa.some((e) => e.action === "reopen" && e.detail.reason === "Supplier invoice arrived late")), JSON.stringify(pa.map((e) => e.action)));
+  const lp = await ok(A2, "list_periods");
+  check("P0-8 list_periods shows the month closed, with its reopening history", lp.periods.length === 1 && lp.periods[0].period === P && lp.periods[0].status === "closed" && lp.periods[0].reopen_reason === "Supplier invoice arrived late", JSON.stringify(lp));
+  bs = await ok(A2, "get_balance_sheet");
+  check("P0-8 reports still balance", bs.balanced && bs.ties_to_trial_balance);
+
+  // ---- P0-11 stock adjustments
+  await ok(C, "add_product", { sku: "ADJ-1", name: "Valve", unit_price: 20, reorder_level: 1 });
+  await ok(C, "receive_stock", { sku: "ADJ-1", qty: 10, unit_cost: 5, on_credit: true });
+  const inv0 = await net2(A2, "1200"), adj0 = await net2(A2, "6100");
+  x = await tool(C, "adjust_stock", { sku: "ADJ-1", qty_change: 0, reason: "x" });
+  check("P0-11 zero change rejected", x.isError);
+  x = await tool(C, "adjust_stock", { sku: "ADJ-1", qty_change: -1 });
+  check("P0-11 a reason is required", x.isError && /reason/.test(x.text), x.text);
+  x = await tool(C, "adjust_stock", { sku: "ADJ-1", qty_change: -11, reason: "lost" });
+  check("P0-11 cannot remove more than is on hand", x.isError && /only 10/.test(x.text), x.text);
+  x = await tool(C, "adjust_stock", { sku: "ADJ-1", qty_change: 1.5, reason: "x" });
+  check("P0-11 whole numbers only", x.isError);
+  x = await tool(C, "adjust_stock", { sku: "NOPE", qty_change: -1, reason: "x" });
+  check("P0-11 unknown SKU", x.isError && /not found/.test(x.text));
+  x = await ok(C, "adjust_stock", { sku: "ADJ-1", qty_change: -3, reason: "Water damage" });
+  check("P0-11 a write-off reduces stock and reports the value", x.stock_qty === 7 && x.adjustment.value === 15 && x.adjustment.kind === "loss" && x.adjustment.journal_entry_id, JSON.stringify(x));
+  eq("P0-11 inventory fell by the cost of the units", Math.round((await net2(A2, "1200") - inv0) * 100) / 100, -15);
+  eq("P0-11 the loss went to Inventory Adjustments", Math.round((await net2(A2, "6100") - adj0) * 100) / 100, 15);
+  const adjEntry = (await ok(A2, "get_journal", { limit: 5 })).entries.find((e) => e.type === "stock_adjustment");
+  check("P0-11 the journal entry carries the reason and the user", adjEntry && /Water damage/.test(adjEntry.memo) && adjEntry.created_by === "Cy", JSON.stringify(adjEntry));
+  x = await ok(C, "adjust_stock", { sku: "ADJ-1", qty_change: 2, reason: "Found in the back room" });
+  check("P0-11 found stock is a gain", x.stock_qty === 9 && x.adjustment.kind === "gain" && x.adjustment.value === 10, JSON.stringify(x));
+  eq("P0-11 net effect on Inventory Adjustments", Math.round((await net2(A2, "6100") - adj0) * 100) / 100, 5);
+  const pl = await ok(A2, "get_profit_and_loss", { from: `${today2.slice(0, 7)}-01`, to: today2 });
+  check("P0-11 the adjustment is an expense on the profit and loss", pl.expenses.some((e) => e.account.startsWith("6100") && e.amount === 5), JSON.stringify(pl.expenses));
+  au = await ok(A2, "get_audit_log", { entity_type: "product", user: "Cy" });
+  check("P0-11 the adjustment, with its reason, is in the audit trail", au.entries.some((e) => e.action === "adjust" && e.detail.reason === "Water damage" && e.detail.qty_change === -3), JSON.stringify(au.entries));
+  au = await ok(A2, "get_audit_log", { entity_type: "stock_movement", user: "Cy" });
+  check("P0-11 ...and so is the stock movement, with the reason and the user", au.entries.some((e) => e.detail.reason === "adjustment" && e.detail.note === "Water damage"), JSON.stringify(au.entries));
+  await ok(C, "add_product", { sku: "FREE", name: "Sample", unit_price: 1, reorder_level: 0 });
+  x = await ok(C, "adjust_stock", { sku: "FREE", qty_change: 4, reason: "Samples from supplier" });
+  check("P0-11 a zero-cost product changes quantity with nothing to post", x.stock_qty === 4 && x.adjustment.journal_entry_id === null && /nothing to post/.test(x.note), JSON.stringify(x));
+  await ok(C, "add_product", { sku: "ADJ-2", name: "Seal", unit_price: 9, reorder_level: 0 });
+  await ok(C, "receive_stock", { sku: "ADJ-2", qty: 5, unit_cost: 4, on_credit: true });
+  const burst = await Promise.all(Array.from({ length: 10 }, () => tool(C, "adjust_stock", { sku: "ADJ-2", qty_change: -1, reason: "burst" })));
+  const wins = burst.filter((b) => !b.isError).length;
+  eq("P0-11 ten concurrent write-offs of five units: exactly five succeed", wins, 5);
+  const seal = (await ok(C, "list_products", { search: "ADJ-2" })).products[0];
+  eq("P0-11 and stock ends at zero, never negative", seal.stock_qty, 0);
+  const prods = (await ok(A2, "list_products")).products;
+  eq("P0-11 the Inventory account still equals the value of stock on hand", await net2(A2, "1200"), Math.round(prods.reduce((s, p) => s + p.stock_value, 0) * 100) / 100);
+  await balanced2(A2, "P0-11");
+
+  // ---- P0-12 pagination and filters
+  for (let i = 0; i < 6; i++) await ok(A2, "create_invoice", { client: "Beta Ltd", items: [{ description: `Item ${i}`, qty: 1, unit_price: 10 + i }] });
+  await ok(A2, "create_invoice", { client: "Beta Ltd", items: [{ description: "Older", qty: 1, unit_price: 99 }], issue_date: daysAgo2(10) });
+  const all1 = await ok(A2, "list_invoices", {});
+  check("P0-12 list_invoices carries total, limit, offset and has_more", all1.total >= 8 && all1.limit === 50 && all1.offset === 0 && all1.has_more === false && all1.invoices.length === all1.total, JSON.stringify([all1.total, all1.limit, all1.has_more]));
+  const pg1 = await ok(A2, "list_invoices", { limit: 3 });
+  const pg2 = await ok(A2, "list_invoices", { limit: 3, offset: 3 });
+  check("P0-12 paging: first page full with more to come", pg1.invoices.length === 3 && pg1.has_more === true && pg1.total === all1.total);
+  check("P0-12 paging: the next page continues where the first stopped", pg2.invoices.map((i) => i.number).join() === all1.invoices.slice(3, 6).map((i) => i.number).join(), JSON.stringify(pg2.invoices.map((i) => i.number)));
+  const last = await ok(A2, "list_invoices", { limit: 3, offset: all1.total - 1 });
+  eq("P0-12 the last page says there is no more", [last.invoices.length, last.has_more], [1, false]);
+  eq("P0-12 an offset past the end is empty", (await ok(A2, "list_invoices", { offset: 5000 })).invoices.length, 0);
+  eq("P0-12 the page size is capped at 200", (await ok(A2, "list_invoices", { limit: 100000 })).limit, 200);
+  x = await tool(A2, "list_invoices", { limit: 0 });
+  check("P0-12 a zero page size is rejected", x.isError);
+  const dated = await ok(A2, "list_invoices", { from: daysAgo2(15), to: daysAgo2(5) });
+  eq("P0-12 date filter on invoices (by issue date)", dated.invoices.map((i) => i.total), [99]);
+  eq("P0-12 date filter: from today leaves out the older invoice", (await ok(A2, "list_invoices", { from: today2 })).invoices.some((i) => i.total === 99), false);
+  x = await tool(A2, "list_invoices", { from: today2, to: daysAgo2(5) });
+  check("P0-12 from after to is rejected", x.isError && /after/.test(x.text), x.text);
+  check("P0-12 filters combine with paging", (await ok(A2, "list_invoices", { status: "open", limit: 2 })).invoices.length === 2);
+  const jp = await ok(A2, "get_journal", { limit: 3 });
+  check("P0-12 the journal is paged", jp.entries.length === 3 && jp.has_more === true && jp.total > 3);
+  const jp2 = await ok(A2, "get_journal", { limit: 3, offset: 3 });
+  check("P0-12 journal pages do not overlap", jp.entries.every((e) => !jp2.entries.some((f) => f.entry_id === e.entry_id)));
+  check("P0-12 journal date filter", (await ok(A2, "get_journal", { from: inP, to: inP, limit: 200 })).entries.every((e) => e.date === inP) && (await ok(A2, "get_journal", { from: daysAgo2(-1) })).total === 0);
+  const op = await ok(A2, "list_orders", { limit: 1 });
+  check("P0-12 orders are paged and report totals", op.orders.length === 1 && op.total >= 1 && op.limit === 1);
+  eq("P0-12 order date filter", (await ok(A2, "list_orders", { from: daysAgo2(-1) })).orders.length, 0);
+  eq("P0-12 order client filter", (await ok(A2, "list_orders", { client: "Beta Ltd" })).total, op.total);
+  await approveClient(A2, "Gamma Ltd");
+  const cp = await ok(A2, "list_clients", { limit: 1 });
+  check("P0-12 clients are paged", cp.clients.length === 1 && cp.has_more === true && cp.total >= 2, JSON.stringify([cp.total, cp.has_more]));
+  eq("P0-12 client date filter", (await ok(A2, "list_clients", { from: daysAgo2(-1) })).clients.length, 0);
+  await balanced2(A2, "P0-12 final");
 }
 
 // ------------------------------------------------------------------ report

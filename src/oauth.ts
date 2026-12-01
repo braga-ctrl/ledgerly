@@ -1,5 +1,5 @@
 import type { Context, Hono } from "hono";
-import { authenticate } from "./services";
+import { authenticate, identityOf, type Identity } from "./services";
 import { randomKey, sha256Hex, uid } from "./util";
 
 /**
@@ -25,15 +25,19 @@ const originOf = (c: C) => new URL(c.req.url).origin;
 export const resourceMetadataUrl = (origin: string) => `${origin}/.well-known/oauth-protected-resource`;
 
 /** Accepts either a workspace API key (lgk_…) or an OAuth access token (lga_…). */
-export async function authenticateAny(db: D1Database, token: string | null): Promise<string | null> {
+export async function authenticateAny(db: D1Database, token: string | null): Promise<Identity | null> {
   if (!token) return null;
   if (token.startsWith("lgk_")) return authenticate(db, token);
   if (token.startsWith("lga_")) {
     const row = await db
-      .prepare("SELECT org_id FROM oauth_tokens WHERE token_hash=? AND kind='access' AND expires_at > ?")
+      .prepare(
+        `SELECT t.org_id, t.user_id, u.name AS user_name, u.role AS user_role, u.active AS user_active
+         FROM oauth_tokens t LEFT JOIN users u ON u.id = t.user_id
+         WHERE t.token_hash=? AND t.kind='access' AND t.expires_at > ?`,
+      )
       .bind(await sha256Hex(token), now())
-      .first<{ org_id: string }>();
-    return row?.org_id ?? null;
+      .first<{ org_id: string; user_id: string | null; user_name: string | null; user_role: string | null; user_active: number | null }>();
+    return identityOf(row ?? null);
   }
   return null;
 }
@@ -154,12 +158,12 @@ async function cleanup(db: D1Database) {
   ]);
 }
 
-async function issueTokens(db: D1Database, clientId: string, orgId: string, family: string) {
+async function issueTokens(db: D1Database, clientId: string, orgId: string, family: string, userId: string | null) {
   const access = randomKey("lga_");
   const refresh = randomKey("lgr_");
   await db.batch([
-    db.prepare("INSERT INTO oauth_tokens (token_hash, kind, client_id, org_id, family, expires_at) VALUES (?,?,?,?,?,?)").bind(await sha256Hex(access), "access", clientId, orgId, family, now() + ACCESS_TTL),
-    db.prepare("INSERT INTO oauth_tokens (token_hash, kind, client_id, org_id, family, expires_at) VALUES (?,?,?,?,?,?)").bind(await sha256Hex(refresh), "refresh", clientId, orgId, family, now() + REFRESH_TTL),
+    db.prepare("INSERT INTO oauth_tokens (token_hash, kind, client_id, org_id, family, expires_at, user_id) VALUES (?,?,?,?,?,?,?)").bind(await sha256Hex(access), "access", clientId, orgId, family, now() + ACCESS_TTL, userId),
+    db.prepare("INSERT INTO oauth_tokens (token_hash, kind, client_id, org_id, family, expires_at, user_id) VALUES (?,?,?,?,?,?,?)").bind(await sha256Hex(refresh), "refresh", clientId, orgId, family, now() + REFRESH_TTL, userId),
   ]);
   return { access_token: access, token_type: "Bearer", expires_in: ACCESS_TTL, refresh_token: refresh, scope: SCOPE };
 }
@@ -243,12 +247,12 @@ export function mountOAuth(app: Hono<any>) {
 
     if (f.decision !== "approve") return redirectWith(p.redirect_uri, { error: "access_denied", error_description: "The user cancelled", state: p.state });
 
-    const orgId = await authenticate(c.env.DB, (f.api_key ?? "").trim() || null);
-    if (!orgId) return renderConsent(p, client.name, "That API key was not accepted.");
+    const who = await authenticate(c.env.DB, (f.api_key ?? "").trim() || null);
+    if (!who) return renderConsent(p, client.name, "That API key was not accepted.");
 
     const code = randomKey("lgx_");
-    await c.env.DB.prepare("INSERT INTO oauth_codes (code_hash, client_id, org_id, redirect_uri, code_challenge, expires_at) VALUES (?,?,?,?,?,?)")
-      .bind(await sha256Hex(code), p.client_id, orgId, p.redirect_uri, p.code_challenge, now() + CODE_TTL)
+    await c.env.DB.prepare("INSERT INTO oauth_codes (code_hash, client_id, org_id, redirect_uri, code_challenge, expires_at, user_id) VALUES (?,?,?,?,?,?,?)")
+      .bind(await sha256Hex(code), p.client_id, who.orgId, p.redirect_uri, p.code_challenge, now() + CODE_TTL, who.user?.id ?? null)
       .run();
     return redirectWith(p.redirect_uri, { code, state: p.state });
   });
@@ -264,19 +268,19 @@ export function mountOAuth(app: Hono<any>) {
       if (!/^[A-Za-z0-9\-._~]{43,128}$/.test(f.code_verifier)) return oauthError("invalid_grant", "Invalid code_verifier");
       // DELETE ... RETURNING makes the code single-use even under concurrent requests
       const row = await db
-        .prepare("DELETE FROM oauth_codes WHERE code_hash=? RETURNING client_id, org_id, redirect_uri, code_challenge, expires_at")
+        .prepare("DELETE FROM oauth_codes WHERE code_hash=? RETURNING client_id, org_id, redirect_uri, code_challenge, expires_at, user_id")
         .bind(await sha256Hex(f.code))
-        .first<{ client_id: string; org_id: string; redirect_uri: string; code_challenge: string; expires_at: number }>();
+        .first<{ client_id: string; org_id: string; redirect_uri: string; code_challenge: string; expires_at: number; user_id: string | null }>();
       if (!row || row.expires_at < now()) return oauthError("invalid_grant", "The authorization code is invalid or expired");
       if (row.client_id !== f.client_id || row.redirect_uri !== f.redirect_uri) return oauthError("invalid_grant", "Code was issued to a different client or redirect_uri");
       if ((await s256(f.code_verifier)) !== row.code_challenge) return oauthError("invalid_grant", "PKCE verification failed");
-      return c.json(await issueTokens(db, row.client_id, row.org_id, uid()), 200, noStore);
+      return c.json(await issueTokens(db, row.client_id, row.org_id, uid(), row.user_id), 200, noStore);
     }
 
     if (f.grant_type === "refresh_token") {
       if (!f.refresh_token || !f.client_id) return oauthError("invalid_request", "refresh_token and client_id are required");
       const hash = await sha256Hex(f.refresh_token);
-      const row = await db.prepare("SELECT client_id, org_id, family, used, expires_at FROM oauth_tokens WHERE token_hash=? AND kind='refresh'").bind(hash).first<{ client_id: string; org_id: string; family: string; used: number; expires_at: number }>();
+      const row = await db.prepare("SELECT client_id, org_id, family, used, expires_at, user_id FROM oauth_tokens WHERE token_hash=? AND kind='refresh'").bind(hash).first<{ client_id: string; org_id: string; family: string; used: number; expires_at: number; user_id: string | null }>();
       if (!row || row.client_id !== f.client_id || row.expires_at < now()) return oauthError("invalid_grant", "The refresh token is invalid or expired");
       if (row.used) {
         // A rotated token was presented again: assume theft and kill the whole grant.
@@ -285,7 +289,7 @@ export function mountOAuth(app: Hono<any>) {
       }
       const claimed = await db.prepare("UPDATE oauth_tokens SET used=1 WHERE token_hash=? AND used=0").bind(hash).run();
       if (claimed.meta.changes !== 1) return oauthError("invalid_grant", "The refresh token was already used");
-      return c.json(await issueTokens(db, row.client_id, row.org_id, row.family), 200, noStore);
+      return c.json(await issueTokens(db, row.client_id, row.org_id, row.family, row.user_id), 200, noStore);
     }
 
     return oauthError("unsupported_grant_type", "Supported grant types: authorization_code, refresh_token");

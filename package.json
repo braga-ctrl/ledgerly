@@ -10,7 +10,8 @@
     "db:migrate:local": "wrangler d1 migrations apply ledgerly-db --local",
     "db:migrate:remote": "wrangler d1 migrations apply ledgerly-db --remote",
     "typecheck": "tsc --noEmit",
-    "test": "node scripts/smoke-test.mjs"
+    "test": "node scripts/smoke-test.mjs",
+    "test:db": "node scripts/db-invariants-test.mjs"
   },
   "dependencies": {
     "hono": "^4.6.0"

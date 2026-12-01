@@ -16,11 +16,21 @@ Always report everything in the dashboard's `warnings` list first, in plain word
 Work through these in order and stop to tell the user if any check fails:
 
 1. `get_trial_balance`: confirm `balanced` is true. If it is not, say so first and show the totals; do not continue as if the books were fine.
+1b. `get_balance_sheet` as of the last day of the month: report assets, liabilities and equity, and confirm `balanced` and `ties_to_trial_balance` are both true (assets equal liabilities plus equity, and the figures reconcile to the trial balance).
 2. `get_profit_and_loss` with `from` and `to` for the month: revenue, cost of goods sold, gross profit, expenses, net income.
 3. `get_ar_aging`: list clients with balances past 30 days, largest first.
 4. `get_low_stock`: list products at or below their reorder level.
 5. `get_journal` if the user wants to audit something specific. Entries carry ids; an entry that was reversed shows `reversed_by`, and a reversing entry shows what it reverses and why.
-6. `get_audit_log` to see who changed what: product and client edits, setting changes, reversals and credit notes.
+6. `get_audit_log` to see who did what and when. It covers every order, invoice, payment, stock movement, credit note and journal entry (with the person who made it) as well as edits and corrections. Filter with `user`, `from` and `to`, or `document` (an id or an invoice or credit note number: shows the document and everything that belongs to it).
+7. When the user is happy with the month, offer `close_period` for it. Closing is an admin action: nothing dated inside a closed month can be posted afterwards, so only close when the user says the month is final. Only finished months can be closed. Never close a period on your own.
+
+## Closed months
+
+`list_periods` shows which months are closed. If something needs posting into a closed month, say so and explain the options: date it in an open month (a correction dated today can reverse an older entry), or have an admin reopen the month with `reopen_period` and a real reason. The reason is recorded and shown on the period and in the audit log. Never reopen a month without the user asking, and never invent a reason.
+
+## People and who did what
+
+Every record carries the name of the user who created it (`whoami` shows who you are signed in as). If the user wants each person's actions separated, an admin can add people with `create_user`: each gets their own key, shown once, so pass it to them privately and never repeat it back. `reset_user_key` replaces a lost key and `deactivate_user` switches someone off; their name stays on what they did. Only admins can use these. `update_settings` with `require_named_users` stops the shared workspace key from posting once everyone has their own, and it needs an admin user first.
 
 ## Correcting the books
 

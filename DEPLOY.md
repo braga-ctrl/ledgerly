@@ -47,6 +47,8 @@ npx wrangler deploy
 
 Apply the migration **before** deploying: the new code reads columns and tables the migration creates.
 
+**Migration 0004 (control and reporting)** adds users, the period table, attribution columns and the database triggers that make posted journal entries immutable. It marks every existing journal entry as posted and changes no amounts. After it, the database refuses to edit or delete a posted entry or its lines, to delete invoices, orders, payments or users, and to edit payments, stock movements or credit notes. Existing keys keep working and show as "workspace". Create named users afterwards with `create_user` (as the workspace key) and, when everyone has one, switch on `require_named_users`.
+
 ## 2. Create a workspace for your company
 
 ```bash
@@ -65,7 +67,7 @@ Lost or leaked a key? `POST $URL/admin/orgs/<org_id>/rotate-keys` (same admin he
 BASE_URL=$URL ADMIN_TOKEN=<your admin token> node scripts/smoke-test.mjs
 ```
 
-It runs 259 checks against the live Worker. It creates four throwaway workspaces named *Northwind Trading*, *Other Co*, *Third* and *Sprint One Co*, so run it on a fresh deployment, not alongside real data.
+It runs 374 checks against the live Worker. It creates throwaway workspaces named *Northwind Trading*, *Other Co*, *Third*, *Sprint One Co*, *Sprint Two Co* and *Sprint Two Solo*, so run it on a fresh deployment, not alongside real data. (The database-level test, `npm run test:db`, only ever runs against the local database.)
 
 ## 4. Try it in Claude as a custom connector
 
@@ -136,7 +138,7 @@ Portal > Submit new > **MCP connector**.
 | Step | What to enter |
 | --- | --- |
 | Connection | `$URL/mcp` |
-| Tools | They sync automatically. All 35 tools have a `title` and `readOnlyHint`/`destructiveHint` annotations; `void_invoice`, `cancel_order`, `issue_credit_note` and `reverse_journal_entry` are marked destructive. |
+| Tools | They sync automatically. All 45 tools have a `title` and `readOnlyHint`/`destructiveHint` annotations; `void_invoice`, `cancel_order`, `issue_credit_note`, `reverse_journal_entry`, `reset_user_key`, `deactivate_user` and `reopen_period` are marked destructive. |
 | Listing | Name, one-liner, description, categories, documentation URL (the GitHub README), privacy policy URL `$URL/privacy`, support contact, icon `plugin/assets/icon.png` |
 | Authentication | OAuth 2.0. The server supports dynamic client registration and PKCE (S256) and advertises its metadata at `/.well-known/oauth-authorization-server` and `/.well-known/oauth-protected-resource`. Choose the option for users signing in through the server's own OAuth flow, with no client ID or secret to enter. |
 | Test & launch | The reviewer account from 8a. Confirm you ran every tool (step 4 above, or MCP Inspector). |
